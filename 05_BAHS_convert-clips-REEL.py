@@ -32,7 +32,7 @@ from bahs_core import (
 )
 
 SCRIPT_NAME = "05_BAHS_convert-clips-REEL"
-DEFAULT_IMGSZ = 960
+DEFAULT_IMGSZ = 1280
 COCO_SPORTS_BALL_CLASS = 32
 BALL_KEYWORDS = ("sports ball", "basketball", "ball")
 UNIFORM_CLIP_RE = re.compile(r"^.+_(?:1080P|REEL)_clip_\d{2}_(?:\d{1,2}-)?\d{1,2}-\d{2}\.mp4$", re.IGNORECASE)
@@ -635,11 +635,11 @@ def main() -> None:
     parser.add_argument("--tipo", default="HIGHLIGHTS")
     parser.add_argument("--sottotitolo", default="CAMPIONATO - TEAM vs TEAM")
     parser.add_argument("--formato", default="REEL")
-    parser.add_argument("--model", default="yolo26l.pt")
+    parser.add_argument("--model", default="yolo26x.pt")
     parser.add_argument("--device", default="auto", help="Dispositivo YOLO: auto, cpu, cuda:0, 0,1, cuda:0,cuda:1...")
-    parser.add_argument("--conf", type=float, default=0.50)
-    parser.add_argument("--alpha", type=float, default=0.25)
-    parser.add_argument("--gap-frames", type=int, default=35)
+    parser.add_argument("--conf", type=float, default=0.40)
+    parser.add_argument("--alpha", type=float, default=0.10)
+    parser.add_argument("--gap-frames", type=int, default=60)
     parser.add_argument("--imgsz", default=str(DEFAULT_IMGSZ), help="Risoluzione inferenza YOLO (default 960)")
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
