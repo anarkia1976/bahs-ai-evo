@@ -201,6 +201,8 @@ class BahsGuiApp(BaseWindow):
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.status_queue: queue.Queue[tuple[str, int | None, int | None]] = queue.Queue()
         self.current_proc: subprocess.Popen | None = None
+        self.audio_proc: subprocess.Popen | None = None
+        self.btn_play_music = None
         self.worker_thread: threading.Thread | None = None
         self.stop_requested = False
 
@@ -370,6 +372,7 @@ class BahsGuiApp(BaseWindow):
             self._append_log(f"[GUI][WARN] Impossibile caricare impostazioni: {exc}\n")
 
     def _on_close_save_settings(self) -> None:
+        self._stop_music_playback()
         self._save_settings()
         self.destroy()
 
@@ -910,6 +913,67 @@ class BahsGuiApp(BaseWindow):
         ])
         return tracks[0] if tracks else None
 
+    def _stop_music_playback(self) -> None:
+        proc = self.audio_proc
+        self.audio_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if self.btn_play_music is not None:
+            try:
+                self.btn_play_music.configure(text="Ascolta")
+            except Exception:
+                pass
+
+    def _watch_audio_proc(self, proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            if self.audio_proc is proc:
+                self.after(200, lambda: self._watch_audio_proc(proc))
+            return
+        if self.audio_proc is proc:
+            self.audio_proc = None
+            if self.btn_play_music is not None:
+                try:
+                    self.btn_play_music.configure(text="Ascolta")
+                except Exception:
+                    pass
+
+    def _toggle_music_playback(self) -> None:
+        if self.audio_proc is not None and self.audio_proc.poll() is None:
+            self._stop_music_playback()
+            self._append_log("[MUSIC] Riproduzione anteprima fermata.\n")
+            return
+
+        root = Path(self.base_dir_var.get().strip() or ".").resolve()
+        music_file = self._find_extra_music(root)
+        if not music_file or not music_file.is_file():
+            messagebox.showinfo("Nessuna traccia", "Nessun file audio disponibile nella cartella MUSIC/.")
+            return
+
+        if shutil.which("ffplay"):
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            proc = subprocess.Popen(
+                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(music_file)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+            self.audio_proc = proc
+            if self.btn_play_music is not None:
+                self.btn_play_music.configure(text="Stop")
+            self._append_log(f"[MUSIC] Riproduzione anteprima: {music_file.name}\n")
+            self.after(200, lambda p=proc: self._watch_audio_proc(p))
+        elif os.name == "nt":
+            os.startfile(str(music_file))  # type: ignore[attr-defined]
+            self._append_log(f"[MUSIC] Aperta traccia con player di sistema: {music_file.name}\n")
+        else:
+            messagebox.showwarning(
+                "Player non disponibile",
+                "Installa 'ffplay' (incluso con FFmpeg) per ascoltare la traccia direttamente dalla GUI.",
+            )
+
     def _refresh_extra_assets_status(self) -> None:
         root = Path(self.base_dir_var.get().strip() or ".").resolve()
         extra_dir = root / "EXTRA"
@@ -924,6 +988,12 @@ class BahsGuiApp(BaseWindow):
             self.asset_font_lbl.configure(text=f"Attuale: {font_file.name}" if font_file else "Attuale: nessuno")
         if hasattr(self, "asset_music_lbl"):
             self.asset_music_lbl.configure(text=f"Attuale: {music_file.name}" if music_file else "Attuale: nessuno")
+
+        if self.btn_play_music is not None:
+            has_music = music_file is not None and music_file.is_file()
+            if not has_music:
+                self._stop_music_playback()
+            self.btn_play_music.configure(state=NORMAL if has_music else DISABLED)
 
     def _backup_existing_files(self, backup_dir: Path, files_to_backup: list[Path], stamp: str) -> list[str]:
         moved_names: list[str] = []
@@ -1001,6 +1071,7 @@ class BahsGuiApp(BaseWindow):
             self._refresh_extra_assets_status()
             self._append_log(f"[EXTRA] Caricato {kind}: {target_path.name}\n")
         else:
+            self._stop_music_playback()
             music_dir.mkdir(parents=True, exist_ok=True)
             removed_mp3: list[str] = []
             for p in music_dir.iterdir():
@@ -1596,6 +1667,17 @@ class BahsGuiApp(BaseWindow):
             status_lbl.pack(anchor=W, pady=(2, 0))
             setattr(self, attr_name, status_lbl)
 
+            if kind == "music":
+                self.btn_play_music = self._btn(
+                    row,
+                    "Ascolta",
+                    self._toggle_music_playback,
+                    bootstyle="success-outline",
+                    icon_name="play_arrow",
+                    icon_color="#22c55e",
+                )
+                self.btn_play_music.pack(side=RIGHT, padx=(6, 0))
+
             self._btn(
                 row,
                 "Carica...",
@@ -1641,6 +1723,7 @@ class BahsGuiApp(BaseWindow):
     def _choose_base_dir(self) -> None:
         chosen = filedialog.askdirectory(initialdir=self.base_dir_var.get() or ".")
         if chosen:
+            self._stop_music_playback()
             self.base_dir_var.set(chosen)
             self._load_settings()
             self._on_tipo_changed()
