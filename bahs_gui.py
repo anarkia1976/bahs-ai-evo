@@ -21,9 +21,10 @@ except ImportError:
     HAS_TTKB = False
 
 try:
-    from PIL import Image, ImageDraw, ImageTk
+    from PIL import Image, ImageDraw, ImageFont, ImageTk
     HAS_PIL = True
 except ImportError:
+    ImageFont = None
     HAS_PIL = False
 
 try:
@@ -214,6 +215,8 @@ class BahsGuiApp(BaseWindow):
 
         self._window_icon_img: tk.PhotoImage | None = None
         self._extra_logo_img: tk.PhotoImage | None = None
+        self._asset_tab_logo_img: tk.PhotoImage | None = None
+        self._asset_tab_font_img: tk.PhotoImage | None = None
         self._last_normal_geometry: str = "1180x820"
 
         # Carica eventuali parametri e dimensione finestra salvati in precedenza
@@ -926,6 +929,113 @@ class BahsGuiApp(BaseWindow):
         ])
         return tracks[0] if tracks else None
 
+    def _load_scaled_photo(self, file_path: Path, max_w: int, max_h: int) -> tk.PhotoImage | None:
+        if HAS_PIL:
+            pil_img = Image.open(file_path)
+            if pil_img.mode not in ("RGB", "RGBA"):
+                pil_img = pil_img.convert("RGBA")
+            pil_img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+            return ImageTk.PhotoImage(pil_img)
+
+        tk_img = tk.PhotoImage(file=str(file_path))
+        w, h = tk_img.width(), tk_img.height()
+        scale = max(1, math.ceil(max(w / max_w, h / max_h)))
+        if scale > 1:
+            tk_img = tk_img.subsample(scale, scale)
+        return tk_img
+
+    def _build_font_preview_photo(self, font_path: Path, box_w: int = 230, box_h: int = 44) -> tk.PhotoImage | None:
+        if not HAS_PIL or ImageFont is None:
+            return None
+        try:
+            bg_rgb = _hex_to_rgb("#181b20" if HAS_TTKB else "#f4f6f8") + (255,)
+            border_rgb = _hex_to_rgb("#334155" if HAS_TTKB else "#cbd5e1") + (255,)
+            fg_rgb = _hex_to_rgb("#f8fafc" if HAS_TTKB else "#111827") + (255,)
+            sub_rgb = _hex_to_rgb("#38bdf8" if HAS_TTKB else "#0284c7") + (255,)
+
+            canvas_img = Image.new("RGBA", (box_w, box_h), bg_rgb)
+            draw = ImageDraw.Draw(canvas_img)
+            draw.rounded_rectangle([0, 0, box_w - 1, box_h - 1], radius=6, outline=border_rgb, width=1)
+
+            sample_text = "HIGHLIGHTS · Abc 123"
+            chosen_font = None
+            for size in range(24, 9, -1):
+                try:
+                    candidate = ImageFont.truetype(str(font_path), size=size)
+                    bbox = draw.textbbox((0, 0), sample_text, font=candidate)
+                    tw = bbox[2] - bbox[0]
+                    th = bbox[3] - bbox[1]
+                    if tw <= box_w - 16 and th <= box_h - 8:
+                        chosen_font = candidate
+                        break
+                except Exception:
+                    continue
+
+            if chosen_font is None:
+                return None
+
+            bbox = draw.textbbox((0, 0), sample_text, font=chosen_font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            tx = max(8, (box_w - tw) // 2 - bbox[0])
+            ty = max(4, (box_h - th) // 2 - bbox[1])
+            draw.text((tx, ty), sample_text, font=chosen_font, fill=fg_rgb)
+            draw.rectangle([2, box_h - 3, box_w - 3, box_h - 2], fill=sub_rgb)
+            return ImageTk.PhotoImage(canvas_img)
+        except Exception:
+            return None
+
+    def _refresh_asset_tab_previews(self, logo_file: Path | None, font_file: Path | None) -> None:
+        if hasattr(self, "asset_logo_preview_lbl"):
+            if logo_file and logo_file.is_file():
+                try:
+                    self._asset_tab_logo_img = self._load_scaled_photo(logo_file, max_w=110, max_h=54)
+                    if self._asset_tab_logo_img is not None:
+                        self.asset_logo_preview_lbl.configure(
+                            image=self._asset_tab_logo_img,
+                            text="",
+                            width=self._asset_tab_logo_img.width(),
+                            height=self._asset_tab_logo_img.height(),
+                        )
+                    else:
+                        self.asset_logo_preview_lbl.configure(image="", text=logo_file.name, width=16, height=3)
+                except Exception:
+                    self._asset_tab_logo_img = None
+                    self.asset_logo_preview_lbl.configure(image="", text="Anteprima N/D", width=16, height=3)
+            else:
+                self._asset_tab_logo_img = None
+                self.asset_logo_preview_lbl.configure(image="", text="Nessun logo", width=16, height=3)
+
+        if hasattr(self, "asset_font_preview_lbl"):
+            if font_file and font_file.is_file():
+                preview_img = self._build_font_preview_photo(font_file, box_w=230, box_h=44)
+                if preview_img is not None:
+                    self._asset_tab_font_img = preview_img
+                    self.asset_font_preview_lbl.configure(
+                        image=self._asset_tab_font_img,
+                        text="",
+                        width=self._asset_tab_font_img.width(),
+                        height=self._asset_tab_font_img.height(),
+                    )
+                else:
+                    self._asset_tab_font_img = None
+                    self.asset_font_preview_lbl.configure(
+                        image="",
+                        text=f"Font: {font_file.name}",
+                        font=("Segoe UI", 9, "bold"),
+                        width=24,
+                        height=2,
+                    )
+            else:
+                self._asset_tab_font_img = None
+                self.asset_font_preview_lbl.configure(
+                    image="",
+                    text="Nessun font",
+                    font=("Segoe UI", 8),
+                    width=24,
+                    height=2,
+                )
+
     def _stop_music_playback(self) -> None:
         proc = self.audio_proc
         self.audio_proc = None
@@ -1001,6 +1111,8 @@ class BahsGuiApp(BaseWindow):
             self.asset_font_lbl.configure(text=f"Attuale: {font_file.name}" if font_file else "Attuale: nessuno")
         if hasattr(self, "asset_music_lbl"):
             self.asset_music_lbl.configure(text=f"Attuale: {music_file.name}" if music_file else "Attuale: nessuno")
+
+        self._refresh_asset_tab_previews(logo_file, font_file)
 
         if self.btn_play_music is not None:
             has_music = music_file is not None and music_file.is_file()
@@ -1112,29 +1224,18 @@ class BahsGuiApp(BaseWindow):
             return
 
         try:
-            if HAS_PIL:
-                pil_img = Image.open(logo_path)
-                pil_img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
-                self._extra_logo_img = ImageTk.PhotoImage(pil_img)
+            scaled_img = self._load_scaled_photo(logo_path, max_w=max_w, max_h=max_h)
+            if scaled_img is not None:
+                self._extra_logo_img = scaled_img
                 self.logo_preview_lbl.configure(
                     image=self._extra_logo_img,
                     text="",
-                    width=pil_img.width,
-                    height=pil_img.height,
+                    width=self._extra_logo_img.width(),
+                    height=self._extra_logo_img.height(),
                 )
             else:
-                tk_img = tk.PhotoImage(file=str(logo_path))
-                w, h = tk_img.width(), tk_img.height()
-                scale = max(1, math.ceil(max(w / max_w, h / max_h)))
-                if scale > 1:
-                    tk_img = tk_img.subsample(scale, scale)
-                self._extra_logo_img = tk_img
-                self.logo_preview_lbl.configure(
-                    image=self._extra_logo_img,
-                    text="",
-                    width=tk_img.width(),
-                    height=tk_img.height(),
-                )
+                self._extra_logo_img = None
+                self.logo_preview_lbl.configure(image="", text="Logo err", width=15, height=4)
         except Exception:
             self._extra_logo_img = None
             self.logo_preview_lbl.configure(image="", text="Logo err", width=15, height=4)
@@ -1317,7 +1418,7 @@ class BahsGuiApp(BaseWindow):
         )
         self.logo_preview_lbl.grid(row=0, column=1, sticky=NS)
 
-        # --- Notebook (non si espande eccessivamente in altezza così lascia spazio alla console) ---
+        # --- Notebook ---
         notebook = ttk.Notebook(main_pad)
         notebook.pack(fill=X, expand=False, pady=(0, 8))
 
@@ -1427,7 +1528,7 @@ class BahsGuiApp(BaseWindow):
         )
         self.status_text_lbl.pack(side=LEFT)
 
-        # --- Console Output Live (si espande automaticamente a tutto schermo) ---
+        # --- Console Output Live ---
         log_box = ttk.LabelFrame(main_pad, text="  Output Elaborazione  ", padding=8)
         log_box.pack(fill=BOTH, expand=True)
 
@@ -1536,7 +1637,6 @@ class BahsGuiApp(BaseWindow):
         steps_box.columnconfigure(1, weight=1, uniform="steps_col")
 
     def _build_advanced_tab(self, parent: ttk.Frame) -> None:
-        # Griglia a 2 colonne per ottimizzare lo spazio verticale ed evitare lo scroll a schermo intero
         grid_wrap = ttk.Frame(parent)
         grid_wrap.pack(fill=BOTH, expand=True)
         grid_wrap.columnconfigure(0, weight=1, uniform="adv_col")
@@ -1586,7 +1686,7 @@ class BahsGuiApp(BaseWindow):
             ("Prima / Dopo (s)", "Secondi di anticipo (>= 0.0, def. 3.0) e coda (> 0.0, def. 3.0) sul timestamp", "0.0 - 20.0"),
         ])
 
-        # --- Riga 1, Col 0..1 (intera larghezza): Step 05 YOLO ---
+        # --- Riga 1, Col 0..1: Step 05 YOLO ---
         yolo_box = ttk.LabelFrame(grid_wrap, padding=8)
         yolo_box.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(0, 6))
         self._build_adv_step_header(
@@ -1676,6 +1776,7 @@ class BahsGuiApp(BaseWindow):
         ]
 
         muted_color = "#9aa5b4" if HAS_TTKB else "#666666"
+        preview_bg = "#181b20" if HAS_TTKB else "#f1f5f9"
 
         for kind, code, color, title, attr_name in specs:
             box = ttk.LabelFrame(parent, padding=(10, 6))
@@ -1697,7 +1798,36 @@ class BahsGuiApp(BaseWindow):
             status_lbl.pack(anchor=W, pady=(1, 0))
             setattr(self, attr_name, status_lbl)
 
-            if kind == "music":
+            self._btn(
+                row,
+                "Carica...",
+                command=lambda k=kind: self._install_custom_asset(k),
+                bootstyle="info-outline",
+                icon_name="upload",
+                icon_color="#38bdf8",
+            ).pack(side=RIGHT, padx=(8, 0))
+
+            if kind == "logo":
+                self.asset_logo_preview_lbl = tk.Label(
+                    row,
+                    text="Nessun logo",
+                    bg=preview_bg,
+                    fg=muted_color,
+                    relief=tk.FLAT,
+                    bd=0,
+                )
+                self.asset_logo_preview_lbl.pack(side=RIGHT, padx=(8, 4))
+            elif kind == "font":
+                self.asset_font_preview_lbl = tk.Label(
+                    row,
+                    text="Nessun font",
+                    bg=preview_bg,
+                    fg=muted_color,
+                    relief=tk.FLAT,
+                    bd=0,
+                )
+                self.asset_font_preview_lbl.pack(side=RIGHT, padx=(8, 4))
+            elif kind == "music":
                 self.btn_play_music = self._btn(
                     row,
                     "Ascolta",
@@ -1706,16 +1836,7 @@ class BahsGuiApp(BaseWindow):
                     icon_name="play_arrow",
                     icon_color="#22c55e",
                 )
-                self.btn_play_music.pack(side=RIGHT, padx=(6, 0))
-
-            self._btn(
-                row,
-                "Carica...",
-                command=lambda k=kind: self._install_custom_asset(k),
-                bootstyle="info-outline",
-                icon_name="upload",
-                icon_color="#38bdf8",
-            ).pack(side=RIGHT, padx=(10, 0))
+                self.btn_play_music.pack(side=RIGHT, padx=(6, 4))
 
         self._refresh_extra_assets_status()
 
