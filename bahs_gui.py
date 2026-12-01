@@ -174,7 +174,7 @@ class BahsGuiApp(BaseWindow):
             super().__init__()
 
         self.title("BAHS · Basketball Highlights Automation Suite")
-        self.geometry("1120x860")
+        self.geometry("1180x820")
         self.minsize(720, 480)
 
         self._icon_cache: dict[tuple[str, str, int, str], tk.PhotoImage] = {}
@@ -214,7 +214,7 @@ class BahsGuiApp(BaseWindow):
 
         self._window_icon_img: tk.PhotoImage | None = None
         self._extra_logo_img: tk.PhotoImage | None = None
-        self._last_normal_geometry: str = "1120x860"
+        self._last_normal_geometry: str = "1180x820"
 
         # Carica eventuali parametri e dimensione finestra salvati in precedenza
         self._load_settings()
@@ -297,7 +297,6 @@ class BahsGuiApp(BaseWindow):
             h_val = max(480, int(h_str))
             rest = geom[len(size_part):]
 
-            # Evita che la finestra finisca fuori schermo se il monitor è cambiato
             if rest.startswith("+"):
                 coords = rest[1:].split("+")
                 if len(coords) == 2:
@@ -517,19 +516,19 @@ class BahsGuiApp(BaseWindow):
         bg_panel = "#22252a" if HAS_TTKB else parent.cget("background")
         canvas = tk.Canvas(
             parent,
-            width=34,
-            height=34,
+            width=30,
+            height=30,
             bg=bg_panel,
             highlightthickness=0,
             bd=0,
         )
-        canvas.create_oval(3, 3, 31, 31, fill=color, outline=color)
+        canvas.create_oval(2, 2, 28, 28, fill=color, outline=color)
         canvas.create_text(
-            17,
-            17,
+            15,
+            15,
             text=code,
             fill="#ffffff",
-            font=("Segoe UI", 9, "bold"),
+            font=("Segoe UI", 8, "bold"),
         )
         return canvas
 
@@ -671,46 +670,60 @@ class BahsGuiApp(BaseWindow):
     def _build_adv_step_header(self, parent: ttk.Frame, code: str, color: str, title: str, desc: str) -> ttk.Frame:
         has_desc = bool(desc and desc.strip())
         header = ttk.Frame(parent)
-        header.pack(fill=X, pady=(0, 8 if has_desc else 0))
+        header.pack(fill=X, pady=(0, 4 if has_desc else 0))
 
         badge = self._make_step_badge(header, code, color)
-        badge.pack(side=LEFT, padx=(0, 10))
+        badge.pack(side=LEFT, padx=(0, 8))
 
         text_col = ttk.Frame(header)
         text_col.pack(side=LEFT, fill=X, expand=True)
 
-        ttk.Label(text_col, text=title, font=("Segoe UI", 10, "bold")).pack(anchor=W)
+        ttk.Label(text_col, text=title, font=("Segoe UI", 9, "bold")).pack(anchor=W)
 
         if has_desc:
             desc_color = "#9aa5b4" if HAS_TTKB else "#666666"
-            tk.Label(
+            desc_lbl = tk.Label(
                 text_col,
                 text=desc,
                 font=("Segoe UI", 8),
                 fg=desc_color,
                 bg="#22252a" if HAS_TTKB else text_col.cget("background"),
                 anchor=W,
-            ).pack(anchor=W)
+                justify=LEFT,
+            )
+            desc_lbl.pack(anchor=W, fill=X)
+            text_col.bind(
+                "<Configure>",
+                lambda e, lbl=desc_lbl: lbl.configure(wraplength=max(200, e.width - 6)),
+            )
 
         return header
 
     def _add_param_guide(self, parent: ttk.Frame, items: list[tuple[str, str, str]]) -> None:
         guide_frame = ttk.Frame(parent)
-        guide_frame.pack(fill=X, padx=(44, 0), pady=(8, 0))
+        guide_frame.pack(fill=X, padx=(38, 0), pady=(5, 0))
         fg_col = "#9aa5b4" if HAS_TTKB else "#555555"
         bg_col = "#22252a" if HAS_TTKB else guide_frame.cget("background")
+        labels: list[tk.Label] = []
         for label, desc, allowed in items:
             line = tk.Label(
                 guide_frame,
-                text=f"• {label}: {desc}  [Range/Valori: {allowed}]",
+                text=f"• {label}: {desc}  [{allowed}]",
                 font=("Segoe UI", 8),
                 fg=fg_col,
                 bg=bg_col,
                 anchor=W,
                 justify=LEFT,
-                wraplength=920,
             )
-            line.pack(anchor=W, pady=1)
+            line.pack(anchor=W, fill=X, pady=0)
+            labels.append(line)
+
+        def _update_wrap(event):
+            w = max(220, event.width - 8)
+            for lbl in labels:
+                lbl.configure(wraplength=w)
+
+        guide_frame.bind("<Configure>", _update_wrap)
 
     def _list_in_videos(self, base_dir: Path) -> list[Path]:
         in_dir = base_dir / "IN"
@@ -1091,11 +1104,11 @@ class BahsGuiApp(BaseWindow):
     def _refresh_extra_logo(self) -> None:
         root = Path(self.base_dir_var.get().strip() or ".").resolve()
         logo_path = self._find_extra_logo(root)
-        max_w, max_h = 170, 96
+        max_w, max_h = 150, 82
 
         if not logo_path:
             self._extra_logo_img = None
-            self.logo_preview_lbl.configure(image="", text="No logo.png", width=16, height=4)
+            self.logo_preview_lbl.configure(image="", text="No logo.png", width=15, height=4)
             return
 
         try:
@@ -1124,7 +1137,7 @@ class BahsGuiApp(BaseWindow):
                 )
         except Exception:
             self._extra_logo_img = None
-            self.logo_preview_lbl.configure(image="", text="Logo err", width=16, height=4)
+            self.logo_preview_lbl.configure(image="", text="Logo err", width=15, height=4)
 
     def _build_scrollable_container(self, parent: ttk.Frame) -> ttk.Frame:
         panel_bg = self._get_panel_bg(parent)
@@ -1158,8 +1171,8 @@ class BahsGuiApp(BaseWindow):
             canvas.itemconfigure(win_id, width=target_w, height=target_h)
             canvas.configure(scrollregion=(0, 0, target_w, target_h))
 
-            needs_v = req_h > vis_h + 1
-            needs_h = req_w > vis_w + 1
+            needs_v = req_h > vis_h + 2
+            needs_h = req_w > vis_w + 2
             scroll_state["needs_v"] = needs_v
             scroll_state["needs_h"] = needs_h
 
@@ -1191,7 +1204,13 @@ class BahsGuiApp(BaseWindow):
         def _on_mousewheel(event):
             if _is_inside_log_widget(event.widget):
                 return
-            delta = -1 if event.delta > 0 else 1
+            if getattr(event, "num", None) == 4:
+                delta = -1
+            elif getattr(event, "num", None) == 5:
+                delta = 1
+            else:
+                delta = -1 if event.delta > 0 else 1
+
             if event.state & 0x0001:
                 if scroll_state["needs_h"]:
                     canvas.xview_scroll(delta, "units")
@@ -1203,9 +1222,13 @@ class BahsGuiApp(BaseWindow):
 
         def _bind_wheel(_e):
             canvas.bind_all("<MouseWheel>", _on_mousewheel)
+            canvas.bind_all("<Button-4>", _on_mousewheel)
+            canvas.bind_all("<Button-5>", _on_mousewheel)
 
         def _unbind_wheel(_e):
             canvas.unbind_all("<MouseWheel>")
+            canvas.unbind_all("<Button-4>")
+            canvas.unbind_all("<Button-5>")
 
         canvas.bind("<Enter>", _bind_wheel)
         canvas.bind("<Leave>", _unbind_wheel)
@@ -1216,24 +1239,24 @@ class BahsGuiApp(BaseWindow):
 
     def _build_ui(self) -> None:
         root_scroll = self._build_scrollable_container(self)
-        main_pad = ttk.Frame(root_scroll, padding=14)
+        main_pad = ttk.Frame(root_scroll, padding=10)
         main_pad.pack(fill=BOTH, expand=True)
 
         # --- Cartella Progetto, Risorse & Logo EXTRA a destra ---
-        top_box = ttk.LabelFrame(main_pad, text="  Progetto & Risorse di Sistema  ", padding=12)
-        top_box.pack(fill=X, pady=(0, 10))
+        top_box = ttk.LabelFrame(main_pad, text="  Progetto & Risorse di Sistema  ", padding=8)
+        top_box.pack(fill=X, pady=(0, 8))
 
         top_grid = ttk.Frame(top_box)
         top_grid.pack(fill=X)
         top_grid.columnconfigure(0, weight=1)
 
         left_info = ttk.Frame(top_grid)
-        left_info.grid(row=0, column=0, sticky=EW, padx=(0, 16))
+        left_info.grid(row=0, column=0, sticky=EW, padx=(0, 12))
 
         row_dir = ttk.Frame(left_info)
         row_dir.pack(fill=X)
-        ttk.Label(row_dir, text="Cartella Base:").pack(side=LEFT, padx=(0, 8))
-        ttk.Entry(row_dir, textvariable=self.base_dir_var).pack(side=LEFT, fill=X, expand=True, padx=(0, 8))
+        ttk.Label(row_dir, text="Cartella Base:").pack(side=LEFT, padx=(0, 6))
+        ttk.Entry(row_dir, textvariable=self.base_dir_var).pack(side=LEFT, fill=X, expand=True, padx=(0, 6))
         self._btn(
             row_dir,
             "Sfoglia...",
@@ -1241,7 +1264,7 @@ class BahsGuiApp(BaseWindow):
             bootstyle="info-outline",
             icon_name="folder_open",
             icon_color="#38bdf8",
-        ).pack(side=LEFT, padx=(0, 6))
+        ).pack(side=LEFT, padx=(0, 4))
         self._btn(
             row_dir,
             "Crea Cartelle",
@@ -1252,10 +1275,10 @@ class BahsGuiApp(BaseWindow):
         ).pack(side=LEFT)
 
         self.sys_label = ttk.Label(left_info, text="")
-        self.sys_label.pack(anchor=W, pady=(8, 0))
+        self.sys_label.pack(anchor=W, pady=(5, 0))
 
         row_in = ttk.Frame(left_info)
-        row_in.pack(fill=X, pady=(6, 0))
+        row_in.pack(fill=X, pady=(4, 0))
         self.in_status_lbl = ttk.Label(row_in, text="Cartella IN: -")
         self.in_status_lbl.pack(side=LEFT, fill=X, expand=True)
         self._btn(
@@ -1265,7 +1288,7 @@ class BahsGuiApp(BaseWindow):
             bootstyle="success-outline",
             icon_name="upload",
             icon_color="#22c55e",
-        ).pack(side=LEFT, padx=(0, 6))
+        ).pack(side=LEFT, padx=(0, 4))
         self._btn(
             row_in,
             "Pulisci IN/",
@@ -1273,7 +1296,7 @@ class BahsGuiApp(BaseWindow):
             bootstyle="danger-outline",
             icon_name="delete",
             icon_color="#ef4444",
-        ).pack(side=LEFT, padx=(0, 6))
+        ).pack(side=LEFT, padx=(0, 4))
         self._btn(
             row_in,
             "Aggiorna",
@@ -1294,13 +1317,13 @@ class BahsGuiApp(BaseWindow):
         )
         self.logo_preview_lbl.grid(row=0, column=1, sticky=NS)
 
-        # --- Notebook ---
+        # --- Notebook (non si espande eccessivamente in altezza così lascia spazio alla console) ---
         notebook = ttk.Notebook(main_pad)
-        notebook.pack(fill=BOTH, expand=True, pady=(0, 10))
+        notebook.pack(fill=X, expand=False, pady=(0, 8))
 
-        tab_pipe = ttk.Frame(notebook, padding=12)
-        tab_adv = ttk.Frame(notebook, padding=12)
-        tab_assets = ttk.Frame(notebook, padding=12)
+        tab_pipe = ttk.Frame(notebook, padding=8)
+        tab_adv = ttk.Frame(notebook, padding=8)
+        tab_assets = ttk.Frame(notebook, padding=8)
 
         icon_pipe = self._get_ui_icon("play_circle", color="#f97316", size=16)
         icon_adv = self._get_ui_icon("tune", color="#38bdf8", size=16)
@@ -1316,7 +1339,7 @@ class BahsGuiApp(BaseWindow):
 
         # --- Pulsanti Azione ---
         action_bar = ttk.Frame(main_pad)
-        action_bar.pack(fill=X, pady=(0, 10))
+        action_bar.pack(fill=X, pady=(0, 8))
 
         self.btn_run_all = self._btn(
             action_bar,
@@ -1326,7 +1349,7 @@ class BahsGuiApp(BaseWindow):
             icon_name="play_arrow",
             icon_color="#ffffff",
         )
-        self.btn_run_all.pack(side=LEFT, padx=(0, 8))
+        self.btn_run_all.pack(side=LEFT, padx=(0, 6))
 
         self.btn_stop = self._btn(
             action_bar,
@@ -1337,7 +1360,7 @@ class BahsGuiApp(BaseWindow):
             icon_color="#ffffff",
         )
         self.btn_stop.configure(state=DISABLED)
-        self.btn_stop.pack(side=LEFT, padx=(0, 16))
+        self.btn_stop.pack(side=LEFT, padx=(0, 12))
 
         self._btn(
             action_bar,
@@ -1346,7 +1369,7 @@ class BahsGuiApp(BaseWindow):
             bootstyle="info-outline",
             icon_name="folder",
             icon_color="#38bdf8",
-        ).pack(side=LEFT, padx=(0, 6))
+        ).pack(side=LEFT, padx=(0, 4))
         self._btn(
             action_bar,
             "OUT/",
@@ -1354,7 +1377,7 @@ class BahsGuiApp(BaseWindow):
             bootstyle="secondary-outline",
             icon_name="folder",
             icon_color="#94a3b8",
-        ).pack(side=LEFT, padx=(0, 6))
+        ).pack(side=LEFT, padx=(0, 4))
         self._btn(
             action_bar,
             "LOG/",
@@ -1362,7 +1385,7 @@ class BahsGuiApp(BaseWindow):
             bootstyle="secondary-outline",
             icon_name="description",
             icon_color="#94a3b8",
-        ).pack(side=LEFT, padx=(0, 6))
+        ).pack(side=LEFT, padx=(0, 4))
         self._btn(
             action_bar,
             "Pulisci Log",
@@ -1370,7 +1393,7 @@ class BahsGuiApp(BaseWindow):
             bootstyle="warning-outline",
             icon_name="cleaning_services",
             icon_color="#f59e0b",
-        ).pack(side=LEFT, padx=(0, 6))
+        ).pack(side=LEFT, padx=(0, 4))
         self._btn(
             action_bar,
             "Pulisci Cartelle",
@@ -1404,8 +1427,8 @@ class BahsGuiApp(BaseWindow):
         )
         self.status_text_lbl.pack(side=LEFT)
 
-        # --- Console Output Live ---
-        log_box = ttk.LabelFrame(main_pad, text="  Output Elaborazione  ", padding=10)
+        # --- Console Output Live (si espande automaticamente a tutto schermo) ---
+        log_box = ttk.LabelFrame(main_pad, text="  Output Elaborazione  ", padding=8)
         log_box.pack(fill=BOTH, expand=True)
 
         bg_log = "#0d1117" if HAS_TTKB else "#111111"
@@ -1413,7 +1436,7 @@ class BahsGuiApp(BaseWindow):
 
         self.log_text = tk.Text(
             log_box,
-            height=11,
+            height=6,
             wrap=tk.NONE,
             font=("Consolas", 9),
             bg=bg_log,
@@ -1433,59 +1456,59 @@ class BahsGuiApp(BaseWindow):
         log_box.columnconfigure(0, weight=1)
 
     def _build_pipeline_tab(self, parent: ttk.Frame) -> None:
-        cfg = ttk.LabelFrame(parent, text="  Parametri Incontro  ", padding=12)
-        cfg.pack(fill=X, pady=(0, 12))
+        cfg = ttk.LabelFrame(parent, text="  Parametri Incontro  ", padding=8)
+        cfg.pack(fill=X, pady=(0, 8))
 
         cfg.columnconfigure(1, weight=1)
-        cfg.columnconfigure(3, weight=1)
+        cfg.columnconfigure(3, weight=2)
 
-        ttk.Label(cfg, text="Tipo Incontro:").grid(row=0, column=0, sticky=W, pady=6)
+        ttk.Label(cfg, text="Tipo Incontro:").grid(row=0, column=0, sticky=W, pady=3)
         tipo_combo = ttk.Combobox(
             cfg,
             textvariable=self.tipo_var,
             values=["HIGHLIGHTS", "GAMEDAY", "FRIENDLY MATCH", "CUSTOM"],
             state="readonly",
-            width=22,
+            width=20,
         )
-        tipo_combo.grid(row=0, column=1, sticky=W, padx=(8, 20), pady=6)
+        tipo_combo.grid(row=0, column=1, sticky=W, padx=(8, 16), pady=3)
         tipo_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_tipo_changed())
 
-        ttk.Label(cfg, text="Titolo overlay:").grid(row=0, column=2, sticky=W, pady=6)
+        ttk.Label(cfg, text="Titolo overlay:").grid(row=0, column=2, sticky=W, pady=3)
         self.custom_entry = ttk.Entry(cfg, textvariable=self.tipo_custom_var, state=DISABLED)
-        self.custom_entry.grid(row=0, column=3, sticky=EW, padx=(8, 0), pady=6)
+        self.custom_entry.grid(row=0, column=3, sticky=EW, padx=(8, 0), pady=3)
 
-        ttk.Label(cfg, text="Formato Output:").grid(row=1, column=0, sticky=W, pady=6)
+        ttk.Label(cfg, text="Formato Output:").grid(row=1, column=0, sticky=W, pady=3)
         fmt_row = ttk.Frame(cfg)
-        fmt_row.grid(row=1, column=1, sticky=W, padx=(8, 20), pady=6)
+        fmt_row.grid(row=1, column=1, sticky=W, padx=(8, 16), pady=3)
 
         self.fmt_combo = ttk.Combobox(
             fmt_row,
             textvariable=self.formato_var,
             values=["1080P", "REEL"],
             state="readonly",
-            width=14,
+            width=12,
         )
         self.fmt_combo.pack(side=LEFT)
 
         self.fmt_hint_label = ttk.Label(fmt_row, text="")
-        self.fmt_hint_label.pack(side=LEFT, padx=(8, 0))
+        self.fmt_hint_label.pack(side=LEFT, padx=(6, 0))
 
-        ttk.Label(cfg, text="Sottotitolo overlay:").grid(row=1, column=2, sticky=W, pady=6)
-        ttk.Entry(cfg, textvariable=self.sottotitolo_var).grid(row=1, column=3, sticky=EW, padx=(8, 0), pady=6)
+        ttk.Label(cfg, text="Sottotitolo overlay:").grid(row=1, column=2, sticky=W, pady=3)
+        ttk.Entry(cfg, textvariable=self.sottotitolo_var).grid(row=1, column=3, sticky=EW, padx=(8, 0), pady=3)
 
-        steps_box = ttk.LabelFrame(parent, text="  Esecuzione Singolo Step  ", padding=10)
+        steps_box = ttk.LabelFrame(parent, text="  Esecuzione Singolo Step  ", padding=6)
         steps_box.pack(fill=BOTH, expand=True)
 
         for idx, (script_name, code, color, title, desc, _is_interactive) in enumerate(ALL_STEP_SCRIPTS):
             r, c = divmod(idx, 2)
-            row_frame = ttk.Frame(steps_box, padding=(6, 4))
-            row_frame.grid(row=r, column=c, sticky=EW, padx=6, pady=3)
+            row_frame = ttk.Frame(steps_box, padding=(4, 2))
+            row_frame.grid(row=r, column=c, sticky=EW, padx=4, pady=2)
             row_frame.columnconfigure(1, weight=1)
 
             badge = self._make_step_badge(row_frame, code, color)
-            badge.grid(row=0, column=0, rowspan=2, sticky=W, padx=(0, 10))
+            badge.grid(row=0, column=0, rowspan=2, sticky=W, padx=(0, 8))
 
-            title_lbl = ttk.Label(row_frame, text=title, font=("Segoe UI", 10, "bold"))
+            title_lbl = ttk.Label(row_frame, text=title, font=("Segoe UI", 9, "bold"))
             title_lbl.grid(row=0, column=1, sticky=W)
 
             desc_color = "#9aa5b4" if HAS_TTKB else "#666666"
@@ -1507,37 +1530,45 @@ class BahsGuiApp(BaseWindow):
                 icon_name="play_arrow",
                 icon_color="#38bdf8",
                 icon_size=14,
-            ).grid(row=0, column=2, rowspan=2, padx=(10, 0))
+            ).grid(row=0, column=2, rowspan=2, padx=(8, 0))
 
-        steps_box.columnconfigure(0, weight=1)
-        steps_box.columnconfigure(1, weight=1)
+        steps_box.columnconfigure(0, weight=1, uniform="steps_col")
+        steps_box.columnconfigure(1, weight=1, uniform="steps_col")
 
     def _build_advanced_tab(self, parent: ttk.Frame) -> None:
-        ts_box = ttk.LabelFrame(parent, padding=10)
-        ts_box.pack(fill=X, pady=(0, 10))
+        # Griglia a 2 colonne per ottimizzare lo spazio verticale ed evitare lo scroll a schermo intero
+        grid_wrap = ttk.Frame(parent)
+        grid_wrap.pack(fill=BOTH, expand=True)
+        grid_wrap.columnconfigure(0, weight=1, uniform="adv_col")
+        grid_wrap.columnconfigure(1, weight=1, uniform="adv_col")
+
+        # --- Riga 0, Col 0: Step 03 ---
+        ts_box = ttk.LabelFrame(grid_wrap, padding=8)
+        ts_box.grid(row=0, column=0, sticky="nsew", padx=(0, 5), pady=(0, 6))
         self._build_adv_step_header(
             ts_box,
             "03",
             "#f59e0b",
             "Identifica Timestamp",
-            "Velocità di riproduzione durante la marcatura dal vivo (sessione da sottotitolo e video da tipo)",
+            "Velocità riproduzione durante la marcatura dal vivo",
         )
         ts_ctrls = ttk.Frame(ts_box)
-        ts_ctrls.pack(fill=X, padx=(44, 0))
-        ttk.Label(ts_ctrls, text="Velocità riproduzione:").pack(side=LEFT)
+        ts_ctrls.pack(fill=X, padx=(38, 0))
+        ttk.Label(ts_ctrls, text="Velocità:").pack(side=LEFT)
         ttk.Combobox(
             ts_ctrls,
             textvariable=self.ts_speed_var,
             values=["1.0", "2.0", "4.0"],
             state="readonly",
-            width=8,
+            width=7,
         ).pack(side=LEFT, padx=(6, 0))
         self._add_param_guide(ts_box, [
-            ("Velocità riproduzione", "Moltiplica la velocità del player OpenCV durante la marcatura dei timestamp", "1.0, 2.0, 4.0"),
+            ("Velocità", "Moltiplica la velocità del player OpenCV", "1.0, 2.0, 4.0"),
         ])
 
-        split_box = ttk.LabelFrame(parent, padding=10)
-        split_box.pack(fill=X, pady=(0, 10))
+        # --- Riga 0, Col 1: Step 04 ---
+        split_box = ttk.LabelFrame(grid_wrap, padding=8)
+        split_box.grid(row=0, column=1, sticky="nsew", padx=(5, 0), pady=(0, 6))
         self._build_adv_step_header(
             split_box,
             "04",
@@ -1546,18 +1577,18 @@ class BahsGuiApp(BaseWindow):
             "Margine in secondi prima e dopo ogni timestamp salvato",
         )
         split_ctrls = ttk.Frame(split_box)
-        split_ctrls.pack(fill=X, padx=(44, 0))
+        split_ctrls.pack(fill=X, padx=(38, 0))
         ttk.Label(split_ctrls, text="Prima (s):").pack(side=LEFT)
-        ttk.Entry(split_ctrls, textvariable=self.before_var, width=8).pack(side=LEFT, padx=(6, 18))
+        ttk.Entry(split_ctrls, textvariable=self.before_var, width=7).pack(side=LEFT, padx=(4, 14))
         ttk.Label(split_ctrls, text="Dopo (s):").pack(side=LEFT)
-        ttk.Entry(split_ctrls, textvariable=self.after_var, width=8).pack(side=LEFT, padx=(6, 0))
+        ttk.Entry(split_ctrls, textvariable=self.after_var, width=7).pack(side=LEFT, padx=(4, 0))
         self._add_param_guide(split_box, [
-            ("Prima (s)", "Secondi di anticipo rispetto al timestamp salvato (clamped a 0.0s)", ">= 0.0 (es. 0.0 - 15.0, default 3.0)"),
-            ("Dopo (s)", "Secondi di coda dopo il timestamp salvato per formare la durata totale della clip", "> 0.0 (es. 1.0 - 20.0, default 3.0)"),
+            ("Prima / Dopo (s)", "Secondi di anticipo (>= 0.0, def. 3.0) e coda (> 0.0, def. 3.0) sul timestamp", "0.0 - 20.0"),
         ])
 
-        yolo_box = ttk.LabelFrame(parent, padding=10)
-        yolo_box.pack(fill=X, pady=(0, 10))
+        # --- Riga 1, Col 0..1 (intera larghezza): Step 05 YOLO ---
+        yolo_box = ttk.LabelFrame(grid_wrap, padding=8)
+        yolo_box.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(0, 6))
         self._build_adv_step_header(
             yolo_box,
             "05",
@@ -1566,35 +1597,33 @@ class BahsGuiApp(BaseWindow):
             "Modello, dispositivo, soglie, risoluzione inferenza e smoothing per il crop dinamico 9:16",
         )
         yolo_ctrls = ttk.Frame(yolo_box)
-        yolo_ctrls.pack(fill=X, padx=(44, 0))
+        yolo_ctrls.pack(fill=X, padx=(38, 0))
         ttk.Label(yolo_ctrls, text="Modello:").pack(side=LEFT)
-        ttk.Entry(yolo_ctrls, textvariable=self.model_var, width=14).pack(side=LEFT, padx=(6, 12))
+        ttk.Entry(yolo_ctrls, textvariable=self.model_var, width=13).pack(side=LEFT, padx=(4, 10))
         ttk.Label(yolo_ctrls, text="Device:").pack(side=LEFT)
-        ttk.Entry(yolo_ctrls, textvariable=self.device_var, width=9).pack(side=LEFT, padx=(6, 12))
+        ttk.Entry(yolo_ctrls, textvariable=self.device_var, width=8).pack(side=LEFT, padx=(4, 10))
         ttk.Label(yolo_ctrls, text="Conf:").pack(side=LEFT)
-        ttk.Entry(yolo_ctrls, textvariable=self.conf_var, width=6).pack(side=LEFT, padx=(6, 12))
+        ttk.Entry(yolo_ctrls, textvariable=self.conf_var, width=6).pack(side=LEFT, padx=(4, 10))
         ttk.Label(yolo_ctrls, text="Alpha:").pack(side=LEFT)
-        ttk.Entry(yolo_ctrls, textvariable=self.alpha_var, width=6).pack(side=LEFT, padx=(6, 12))
+        ttk.Entry(yolo_ctrls, textvariable=self.alpha_var, width=6).pack(side=LEFT, padx=(4, 10))
         ttk.Label(yolo_ctrls, text="Gap:").pack(side=LEFT)
-        ttk.Entry(yolo_ctrls, textvariable=self.gap_var, width=6).pack(side=LEFT, padx=(6, 12))
+        ttk.Entry(yolo_ctrls, textvariable=self.gap_var, width=5).pack(side=LEFT, padx=(4, 10))
         ttk.Label(yolo_ctrls, text="Imgsz:").pack(side=LEFT)
         ttk.Combobox(
             yolo_ctrls,
             textvariable=self.imgsz_var,
             values=["960", "640", "1280", "auto"],
-            width=8,
-        ).pack(side=LEFT, padx=(6, 0))
+            width=7,
+        ).pack(side=LEFT, padx=(4, 0))
         self._add_param_guide(yolo_box, [
-            ("Modello", "File pesi o nome modello YOLO cercato/scaricato in EXTRA/MODEL/", ".pt, .onnx, .engine, .tflite, .pb (es. yolo26l.pt)"),
-            ("Device", "Dispositivo di inferenza YOLO (con fallback automatico su CPU se non disponibile)", "auto, cpu, cuda:0, 0, 0,1"),
-            ("Conf", "Soglia minima di confidenza per accettare una rilevazione del pallone", "0.01 - 1.00 (default 0.50)"),
-            ("Alpha", "Controlla la fluidità del movimento camera (mappato su finestra 0.20s - 1.20s)", ">= 0.0 (es. 0.05 - 1.00, default 0.25)"),
-            ("Gap", "Numero massimo di frame consecutivi senza rilevazione interpolati linearmente", "intero >= 1 (es. 5 - 120, default 35)"),
-            ("Imgsz", "Risoluzione di inferenza YOLO usata per il rilevamento del pallone", "intero >= 32 (consigliato multiplo di 32: 320 - 1920, default 960; opzionale 'auto')"),
+            ("Modello / Device", "Pesi YOLO in EXTRA/MODEL/ (.pt, .onnx, .engine) e dispositivo inferenza", "auto, cpu, cuda:0, 0"),
+            ("Conf / Alpha / Gap", "Confidenza pallone (0.01-1.0, def. 0.50), fluidità camera (0.05-1.0, def. 0.25), frame interpolati (>= 1, def. 35)", "default: 0.50 / 0.25 / 35"),
+            ("Imgsz", "Risoluzione inferenza YOLO per il rilevamento del pallone", "320 - 1920 o 'auto' (def. 960)"),
         ])
 
-        merge_box = ttk.LabelFrame(parent, padding=10)
-        merge_box.pack(fill=X, pady=(0, 10))
+        # --- Riga 2, Col 0: Step 06 ---
+        merge_box = ttk.LabelFrame(grid_wrap, padding=8)
+        merge_box.grid(row=2, column=0, sticky="nsew", padx=(0, 5))
         self._build_adv_step_header(
             merge_box,
             "06",
@@ -1603,7 +1632,7 @@ class BahsGuiApp(BaseWindow):
             "Gestione delle dissolvenze incrociate tra clip consecutive",
         )
         merge_ctrls = ttk.Frame(merge_box)
-        merge_ctrls.pack(fill=X, padx=(44, 0))
+        merge_ctrls.pack(fill=X, padx=(38, 0))
         if HAS_TTKB:
             ttk.Checkbutton(
                 merge_ctrls,
@@ -1618,24 +1647,25 @@ class BahsGuiApp(BaseWindow):
                 variable=self.no_fade_var,
             ).pack(side=LEFT)
         self._add_param_guide(merge_box, [
-            ("Disattiva fade", "Se attivo, unisce le clip in concat diretto senza transizioni xfade/acrossfade", "True / False (default False)"),
+            ("Disattiva fade", "Concat diretto senza transizioni xfade/acrossfade", "True / False (def. False)"),
         ])
 
-        overlay_box = ttk.LabelFrame(parent, padding=10)
-        overlay_box.pack(fill=X)
+        # --- Riga 2, Col 1: Step 11 ---
+        overlay_box = ttk.LabelFrame(grid_wrap, padding=8)
+        overlay_box.grid(row=2, column=1, sticky="nsew", padx=(5, 0))
         self._build_adv_step_header(
             overlay_box,
             "11",
             "#06b6d4",
             "Testo + Logo",
-            "Durata iniziale di permanenza del banner testuale sul video finale",
+            "Durata iniziale di permanenza del banner testuale sul video",
         )
         overlay_ctrls = ttk.Frame(overlay_box)
-        overlay_ctrls.pack(fill=X, padx=(44, 0))
+        overlay_ctrls.pack(fill=X, padx=(38, 0))
         ttk.Label(overlay_ctrls, text="Durata testo (s):").pack(side=LEFT)
-        ttk.Entry(overlay_ctrls, textvariable=self.duration_var, width=8).pack(side=LEFT, padx=(6, 0))
+        ttk.Entry(overlay_ctrls, textvariable=self.duration_var, width=7).pack(side=LEFT, padx=(6, 0))
         self._add_param_guide(overlay_box, [
-            ("Durata testo (s)", "Secondi di visualizzazione del titolo e del sottotitolo dall'inizio del video", "> 0.0 (es. 3.0 - 60.0, default 15.0)"),
+            ("Durata testo (s)", "Secondi di visibilità titolo/sottotitolo dall'inizio", "> 0.0 (es. 3.0 - 60.0, def. 15.0)"),
         ])
 
     def _build_assets_tab(self, parent: ttk.Frame) -> None:
@@ -1648,23 +1678,23 @@ class BahsGuiApp(BaseWindow):
         muted_color = "#9aa5b4" if HAS_TTKB else "#666666"
 
         for kind, code, color, title, attr_name in specs:
-            box = ttk.LabelFrame(parent, padding=(12, 8))
-            box.pack(fill=X, pady=(0, 8))
+            box = ttk.LabelFrame(parent, padding=(10, 6))
+            box.pack(fill=X, pady=(0, 6))
 
             row = ttk.Frame(box)
             row.pack(fill=X)
 
             badge = self._make_step_badge(row, code, color)
-            badge.pack(side=LEFT, padx=(0, 12))
+            badge.pack(side=LEFT, padx=(0, 10))
 
             info_col = ttk.Frame(row)
             info_col.pack(side=LEFT, fill=X, expand=True)
 
-            ttk.Label(info_col, text=title, font=("Segoe UI", 10, "bold")).pack(anchor=W)
+            ttk.Label(info_col, text=title, font=("Segoe UI", 9, "bold")).pack(anchor=W)
 
-            status_lbl = ttk.Label(info_col, text="Attuale: -", font=("Segoe UI", 9))
+            status_lbl = ttk.Label(info_col, text="Attuale: -", font=("Segoe UI", 8))
             status_lbl.configure(foreground=muted_color)
-            status_lbl.pack(anchor=W, pady=(2, 0))
+            status_lbl.pack(anchor=W, pady=(1, 0))
             setattr(self, attr_name, status_lbl)
 
             if kind == "music":
@@ -1685,7 +1715,7 @@ class BahsGuiApp(BaseWindow):
                 bootstyle="info-outline",
                 icon_name="upload",
                 icon_color="#38bdf8",
-            ).pack(side=RIGHT, padx=(12, 0))
+            ).pack(side=RIGHT, padx=(10, 0))
 
         self._refresh_extra_assets_status()
 
