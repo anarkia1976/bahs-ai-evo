@@ -38,6 +38,7 @@ from bahs_core import (
 )
 
 SCRIPT_NAME = "05_BAHS_convert-clips-REEL"
+SPLIT_SCRIPT_NAME = "04_BAHS_split-original-ALL.py"
 TARGET_W = 1080
 TARGET_H = 1920
 ASPECT_RATIO = TARGET_W / TARGET_H
@@ -49,9 +50,9 @@ DEFAULT_CONF = 0.40
 DEFAULT_ALPHA = 0.10
 DEFAULT_GAP_FRAMES = 60
 DEFAULT_IMGSZ = 1280
+DEFAULT_BEFORE = 3.0
+DEFAULT_AFTER = 3.0
 
-# Classi COCO rilevanti per il basket:
-# 32 = sports ball (pallone), 0 = person (giocatori)
 BALL_CLASS_ID = 32
 PERSON_CLASS_ID = 0
 
@@ -120,10 +121,13 @@ def get_yolo_model(model_path: Path, device_str: str, logger: logging.Logger):
 
 
 def trova_clip_1080p(out_dir: Path, tipo_slug: str) -> list[Path]:
+    if not out_dir.is_dir():
+        return []
+
     prefix = f"{tipo_slug}_1080P_clip_"
     uniform_clips = sorted([
         p for p in out_dir.iterdir()
-        if p.is_file() and p.suffix.lower() == ".mp4" and p.name.startswith(prefix)
+        if p.is_file() and p.suffix.lower() == ".mp4" and p.name.startswith(prefix) and p.stat().st_size > 0
     ])
     if uniform_clips:
         return uniform_clips
@@ -132,9 +136,74 @@ def trova_clip_1080p(out_dir: Path, tipo_slug: str) -> list[Path]:
         p for p in out_dir.iterdir()
         if p.is_file()
         and p.suffix.lower() == ".mp4"
+        and p.stat().st_size > 0
         and p.stem.lower().startswith("canestro_")
         and not p.stem.lower().endswith("_reel")
     ])
+
+
+def crea_clip_1080p_se_mancano(
+    base_dir: Path,
+    out_dir: Path,
+    tipo_raw: str,
+    tipo_slug: str,
+    sottotitolo: str,
+    before_s: float,
+    after_s: float,
+    auto: bool,
+    logger: logging.Logger,
+) -> list[Path]:
+    clips_1080 = trova_clip_1080p(out_dir, tipo_slug)
+    if clips_1080:
+        logger.info(
+            f"[{SCRIPT_NAME}] Trovate {len(clips_1080)} clip 1080P già pronte in 'OUT/' per '{tipo_slug}': conversione REEL diretta."
+        )
+        return clips_1080
+
+    split_script = base_dir / SPLIT_SCRIPT_NAME
+    if not split_script.is_file():
+        logger.error(f"[{SCRIPT_NAME}] Script di taglio '{SPLIT_SCRIPT_NAME}' non trovato in '{base_dir}'.")
+        return []
+
+    logger.info(
+        f"[{SCRIPT_NAME}] Nessuna clip 1080P trovata in 'OUT/' per '{tipo_slug}': avvio '{SPLIT_SCRIPT_NAME}' per crearle."
+    )
+    print(f"{YELLOW}[!] [{SCRIPT_NAME}] Nessuna clip 1080P in 'OUT/': avvio '{SPLIT_SCRIPT_NAME}' prima della conversione REEL...{RESET}")
+
+    cmd = [
+        sys.executable,
+        str(split_script),
+        "--base-dir", str(base_dir),
+        "--tipo", tipo_raw,
+        "--sottotitolo", sottotitolo,
+        "--formato", "1080P",
+        "--before", str(before_s),
+        "--after", str(after_s),
+    ]
+    if auto:
+        cmd.append("--auto")
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(base_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+
+    if rc != 0:
+        logger.error(f"[{SCRIPT_NAME}] '{SPLIT_SCRIPT_NAME}' terminato con codice {rc}.")
+        return []
+
+    clips_1080 = trova_clip_1080p(out_dir, tipo_slug)
+    logger.info(f"[{SCRIPT_NAME}] Clip 1080P disponibili dopo il taglio: {len(clips_1080)}.")
+    return clips_1080
 
 
 def probe_video_streams(path: Path) -> dict:
@@ -283,7 +352,6 @@ def detect_centers_in_clip(
     actual_frames = max(frame_idx, total_frames, 1)
     detected_frames = sorted(raw_ball_centers.keys())
 
-    # Interpolazione lineare tra rilevamenti pallone entro gap_frames
     interpolated: dict[int, float] = dict(raw_ball_centers)
     for i in range(len(detected_frames) - 1):
         f_start = detected_frames[i]
@@ -381,7 +449,6 @@ def render_reel_clip(
         cleanup_temp_paths([raw_video_tmp], logger)
         return False, f"Rendering OpenCV vuoto per '{clip_path.name}'."
 
-    # Mux finale con FFmpeg (H.264 pulito + audio originale se presente)
     cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(raw_video_tmp)]
     if has_audio:
         cmd.extend(["-i", str(clip_path), "-map", "0:v:0", "-map", "1:a:0?", "-c:a", "aac", "-b:a", "192k"])
@@ -442,6 +509,8 @@ def main() -> None:
     parser.add_argument("--alpha", type=float, default=DEFAULT_ALPHA)
     parser.add_argument("--gap-frames", type=int, default=DEFAULT_GAP_FRAMES)
     parser.add_argument("--imgsz", default=str(DEFAULT_IMGSZ))
+    parser.add_argument("--before", type=float, default=DEFAULT_BEFORE)
+    parser.add_argument("--after", type=float, default=DEFAULT_AFTER)
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
 
@@ -458,7 +527,8 @@ def main() -> None:
     logger.info(
         f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | formato='{fmt_slug}' | "
         f"model='{args.model}' | device='{gpu_info['primary_device']}' | conf={args.conf} | "
-        f"alpha={args.alpha} | gap_frames={args.gap_frames} | imgsz={imgsz_val} | auto={args.auto}"
+        f"alpha={args.alpha} | gap_frames={args.gap_frames} | imgsz={imgsz_val} | "
+        f"before={args.before} | after={args.after} | auto={args.auto}"
     )
 
     ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=True)
@@ -476,13 +546,22 @@ def main() -> None:
         logger.error(f"[{SCRIPT_NAME}] Modello YOLO '{args.model}' non trovato in '{dirs['model']}'.")
         sys.exit(1)
 
-    clips_1080 = trova_clip_1080p(dirs["out"], tipo_slug)
+    clips_1080 = crea_clip_1080p_se_mancano(
+        base_dir=base_dir,
+        out_dir=dirs["out"],
+        tipo_raw=args.tipo,
+        tipo_slug=tipo_slug,
+        sottotitolo=args.sottotitolo,
+        before_s=float(args.before),
+        after_s=float(args.after),
+        auto=bool(args.auto),
+        logger=logger,
+    )
     if not clips_1080:
-        print(f"{RED}[X] [{SCRIPT_NAME}] Nessuna clip 1080P trovata in 'OUT/' per '{tipo_slug}'.{RESET}", file=sys.stderr)
-        logger.error(f"[{SCRIPT_NAME}] Nessuna clip 1080P trovata in '{dirs['out']}' per '{tipo_slug}'.")
+        print(f"{RED}[X] [{SCRIPT_NAME}] Nessuna clip 1080P disponibile in 'OUT/' per '{tipo_slug}'.{RESET}", file=sys.stderr)
+        logger.error(f"[{SCRIPT_NAME}] Nessuna clip 1080P disponibile in '{dirs['out']}' per '{tipo_slug}'.")
         sys.exit(1)
 
-    # Pre-carica il modello una sola volta prima del pool parallelo
     try:
         model = get_yolo_model(model_path, gpu_info["primary_device"], logger)
     except Exception as exc:

@@ -27,6 +27,7 @@ from bahs_core import (
 )
 
 SCRIPT_NAME = "04_BAHS_split-original-ALL"
+SOURCE_CLIP_FORMAT = "1080P"
 DEFAULT_BUFFER_BEFORE = 3.0
 DEFAULT_BUFFER_AFTER = 3.0
 
@@ -54,7 +55,34 @@ def load_timestamps(dir_out: Path, tipo_slug: str, fmt_slug: str) -> tuple[list[
     return (times if times else None), txt_path
 
 
-def trova_clip_esistenti(dir_out: Path, tipo_slug: str, fmt_slug: str) -> list[Path]:
+def load_timestamps_with_fallback(
+    dir_out: Path,
+    tipo_slug: str,
+    fmt_slug: str,
+) -> tuple[list[str] | None, Path | None]:
+    for cand_fmt in dict.fromkeys([fmt_slug, SOURCE_CLIP_FORMAT, "REEL"]):
+        times, txt_path = load_timestamps(dir_out, tipo_slug, cand_fmt)
+        if times:
+            return times, txt_path
+    return None, None
+
+
+def resolve_source_video_with_fallback(
+    dir_out: Path,
+    tipo_slug: str,
+    fmt_slug: str,
+    requested_name: str | None = None,
+) -> Path | None:
+    if requested_name:
+        return resolve_merged_orig_path(dir_out, tipo_slug, fmt_slug, requested_name)
+    for cand_fmt in dict.fromkeys([fmt_slug, SOURCE_CLIP_FORMAT, "REEL"]):
+        found = resolve_merged_orig_path(dir_out, tipo_slug, cand_fmt, None)
+        if found and found.is_file():
+            return found
+    return None
+
+
+def trova_clip_esistenti(dir_out: Path, tipo_slug: str, fmt_slug: str = SOURCE_CLIP_FORMAT) -> list[Path]:
     return sorted(dir_out.glob(f"{tipo_slug}_{fmt_slug}_clip_*.mp4"))
 
 
@@ -195,11 +223,11 @@ def main() -> None:
     enable_ansi_console()
     disable_windows_quick_edit()
 
-    parser = argparse.ArgumentParser(description=f"{SCRIPT_NAME} - Taglio clip originali dai timestamp")
+    parser = argparse.ArgumentParser(description=f"{SCRIPT_NAME} - Taglio clip originali 1080P dai timestamp")
     parser.add_argument("--base-dir", default=".")
     parser.add_argument("--tipo", default="HIGHLIGHTS")
     parser.add_argument("--sottotitolo", default="CAMPIONATO - TEAM vs TEAM")
-    parser.add_argument("--formato", default="1080P")
+    parser.add_argument("--formato", default=SOURCE_CLIP_FORMAT)
     parser.add_argument("--before", type=float, default=DEFAULT_BUFFER_BEFORE)
     parser.add_argument("--after", type=float, default=DEFAULT_BUFFER_AFTER)
     parser.add_argument("--auto", action="store_true")
@@ -211,10 +239,12 @@ def main() -> None:
     res = compute_system_resources()
 
     tipo_slug = sanitize_slug(args.tipo)
-    fmt_slug = normalize_format(args.formato)
+    requested_fmt_slug = normalize_format(args.formato)
+    clip_fmt_slug = SOURCE_CLIP_FORMAT
 
     logger.info(
-        f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | formato='{fmt_slug}' | "
+        f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | "
+        f"requested_formato='{requested_fmt_slug}' | clip_formato='{clip_fmt_slug}' | "
         f"before={args.before} | after={args.after} | auto={args.auto} | risorse={res}"
     )
 
@@ -224,13 +254,13 @@ def main() -> None:
         logger.error(f"[{SCRIPT_NAME}] FFmpeg o FFprobe non trovati nel PATH.")
         sys.exit(1)
 
-    existing_clips = trova_clip_esistenti(dirs["out"], tipo_slug, fmt_slug)
+    existing_clips = trova_clip_esistenti(dirs["out"], tipo_slug, clip_fmt_slug)
     if existing_clips:
-        logger.warning(f"[{SCRIPT_NAME}] Trovate {len(existing_clips)} clip già esistenti in OUT.")
+        logger.warning(f"[{SCRIPT_NAME}] Trovate {len(existing_clips)} clip {clip_fmt_slug} già esistenti in OUT.")
         if args.auto:
-            logger.info(f"[{SCRIPT_NAME}] Modalità AUTO: clip esistenti mantenute, step saltato.")
+            logger.info(f"[{SCRIPT_NAME}] Modalità AUTO: clip {clip_fmt_slug} esistenti mantenute, step saltato.")
             return
-        print(f"\n{YELLOW}[!] ATTENZIONE: Trovate {len(existing_clips)} clip già presenti in 'OUT/'.{RESET}", flush=True)
+        print(f"\n{YELLOW}[!] ATTENZIONE: Trovate {len(existing_clips)} clip {clip_fmt_slug} già presenti in 'OUT/'.{RESET}", flush=True)
         print("   1. Sovrascrivi e rigenera tutte le clip")
         print("   2. Salta (mantieni clip esistenti)")
         print("   3. Interrompi script")
@@ -250,22 +280,22 @@ def main() -> None:
                 return
             print(f"{RED}[!] Scelta non valida.{RESET}", flush=True)
 
-    default_v = resolve_merged_orig_path(dirs["out"], tipo_slug, fmt_slug)
+    default_v = resolve_source_video_with_fallback(dirs["out"], tipo_slug, requested_fmt_slug)
     if args.auto:
         video_path = default_v
     else:
-        default_name = default_v.name if default_v else f"{tipo_slug}_{fmt_slug}_merged_orig.mp4"
+        default_name = default_v.name if default_v else f"{tipo_slug}_{requested_fmt_slug}_merged_orig.mp4"
         raw_v = input(f"📁 Nome video in 'OUT/' [INVIO = {default_name}]: ").strip()
-        video_path = resolve_merged_orig_path(dirs["out"], tipo_slug, fmt_slug, raw_v or None)
+        video_path = resolve_source_video_with_fallback(dirs["out"], tipo_slug, requested_fmt_slug, raw_v or None)
 
     if not video_path or not video_path.is_file():
         print(f"\n{RED}[X] [{SCRIPT_NAME}] Video sorgente non trovato in 'OUT/'.{RESET}", file=sys.stderr, flush=True)
         logger.error(f"[{SCRIPT_NAME}] Video sorgente non trovato in '{dirs['out']}'.")
         sys.exit(1)
 
-    basket_times, ts_source_path = load_timestamps(dirs["out"], tipo_slug, fmt_slug)
+    basket_times, ts_source_path = load_timestamps_with_fallback(dirs["out"], tipo_slug, requested_fmt_slug)
     if not basket_times:
-        print(f"\n{RED}[X] [{SCRIPT_NAME}] Nessun timestamp valido trovato in 'OUT/' ({tipo_slug}_{fmt_slug}_timestamps.txt o timestamps.txt).{RESET}", file=sys.stderr, flush=True)
+        print(f"\n{RED}[X] [{SCRIPT_NAME}] Nessun timestamp valido trovato in 'OUT/' ({tipo_slug}_timestamps.txt o timestamps.txt).{RESET}", file=sys.stderr, flush=True)
         logger.error(f"[{SCRIPT_NAME}] Timestamp mancanti o non validi in '{dirs['out']}'.")
         sys.exit(1)
 
@@ -289,7 +319,7 @@ def main() -> None:
 
     clip_duration = buffer_before + buffer_after
     logger.info(
-        f"[{SCRIPT_NAME}] Avvio taglio {len(basket_times)} clip (prima={buffer_before}s, dopo={buffer_after}s, tot={clip_duration}s) "
+        f"[{SCRIPT_NAME}] Avvio taglio {len(basket_times)} clip {clip_fmt_slug} (prima={buffer_before}s, dopo={buffer_after}s, tot={clip_duration}s) "
         f"su {res['norm_workers']} worker (threads_per_worker={res['threads_per_worker']})."
     )
 
@@ -298,7 +328,7 @@ def main() -> None:
         basket_times=basket_times,
         dirs=dirs,
         tipo_slug=tipo_slug,
-        fmt_slug=fmt_slug,
+        fmt_slug=clip_fmt_slug,
         buffer_before=buffer_before,
         clip_duration=clip_duration,
         res=res,

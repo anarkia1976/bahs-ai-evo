@@ -353,7 +353,6 @@ def find_stage_candidates(
             if not name_low.startswith(prefix.lower()):
                 continue
             if music is None:
-                # Accetta sia con _music che senza _music (priorita' a _music sotto)
                 if not name_low.endswith(".mp4"):
                     continue
                 if not text and "_text" in name_low:

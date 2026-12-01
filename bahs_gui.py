@@ -44,6 +44,7 @@ from bahs_core import (
     ensure_project_dirs,
     has_valid_timestamps,
     normalize_format,
+    sanitize_slug,
     setup_step_logger,
 )
 
@@ -77,7 +78,6 @@ TRANSITION_CHOICES = [
     "basket_flash",
 ]
 
-# (script_name, badge_code, badge_color, title, description, is_interactive)
 ALL_STEP_SCRIPTS = [
     (
         "02_BAHS_merge-originals-ALL.py",
@@ -100,7 +100,7 @@ ALL_STEP_SCRIPTS = [
         "04",
         "#ef4444",
         "Taglio Clip",
-        "Estrai le clip attorno ai timestamp salvati",
+        "Estrai le clip 1080P attorno ai timestamp salvati",
         False,
     ),
     (
@@ -211,7 +211,6 @@ class BahsGuiApp(BaseWindow):
         self.sottotitolo_var = tk.StringVar(value=DEFAULT_SUB_TEXT)
         self.formato_var = tk.StringVar(value=DEFAULT_FORMAT)
 
-        # Parametri opzionali per step specifici
         self.ts_speed_var = tk.StringVar(value="1.0")
         self.before_var = tk.StringVar(value="3.0")
         self.after_var = tk.StringVar(value="3.0")
@@ -247,7 +246,6 @@ class BahsGuiApp(BaseWindow):
         self._asset_tab_font_img: tk.PhotoImage | None = None
         self._last_normal_geometry: str = "1180x820"
 
-        # Carica eventuali parametri e dimensione finestra salvati in precedenza
         self._load_settings()
         self.bind("<Configure>", self._on_window_configure)
         self.protocol("WM_DELETE_WINDOW", self._on_close_save_settings)
@@ -978,6 +976,26 @@ class BahsGuiApp(BaseWindow):
             if p.is_file() and p.suffix.lower() in VIDEO_EXTS and p.stat().st_size > 0
         ])
 
+    def _has_1080p_clips(self, base_dir: Path, tipo_raw: str) -> bool:
+        out_dir = base_dir / "OUT"
+        if not out_dir.is_dir():
+            return False
+        tipo_slug = sanitize_slug(tipo_raw)
+        prefix = f"{tipo_slug}_1080P_clip_"
+        if any(
+            p.is_file() and p.suffix.lower() == ".mp4" and p.name.startswith(prefix) and p.stat().st_size > 0
+            for p in out_dir.iterdir()
+        ):
+            return True
+        return any(
+            p.is_file()
+            and p.suffix.lower() == ".mp4"
+            and p.stat().st_size > 0
+            and p.stem.lower().startswith("canestro_")
+            and not p.stem.lower().endswith("_reel")
+            for p in out_dir.iterdir()
+        )
+
     def _refresh_in_videos_status(self) -> None:
         root = Path(self.base_dir_var.get().strip() or ".").resolve()
         videos = self._list_in_videos(root)
@@ -1593,7 +1611,6 @@ class BahsGuiApp(BaseWindow):
         main_pad = ttk.Frame(root_scroll, padding=10)
         main_pad.pack(fill=BOTH, expand=True)
 
-        # --- Cartella Progetto, Risorse & Logo EXTRA a destra ---
         top_box = ttk.LabelFrame(main_pad, text="  Progetto & Risorse di Sistema  ", padding=8)
         top_box.pack(fill=X, pady=(0, 8))
 
@@ -1668,7 +1685,6 @@ class BahsGuiApp(BaseWindow):
         )
         self.logo_preview_lbl.grid(row=0, column=1, sticky=NS)
 
-        # --- Notebook ---
         notebook = ttk.Notebook(main_pad)
         notebook.pack(fill=X, expand=False, pady=(0, 8))
 
@@ -1688,7 +1704,6 @@ class BahsGuiApp(BaseWindow):
         self._build_advanced_tab(tab_adv)
         self._build_assets_tab(tab_assets)
 
-        # --- Pulsanti Azione ---
         action_bar = ttk.Frame(main_pad)
         action_bar.pack(fill=X, pady=(0, 8))
 
@@ -1754,7 +1769,6 @@ class BahsGuiApp(BaseWindow):
             icon_color="#f59e0b",
         ).pack(side=LEFT)
 
-        # Pallino LED e testo di stato (con step corrente / totale) a destra
         panel_bg = self._get_panel_bg(action_bar)
         status_holder = tk.Frame(action_bar, bg=panel_bg, bd=0, highlightthickness=0)
         status_holder.pack(side=RIGHT, padx=(8, 2))
@@ -1778,7 +1792,6 @@ class BahsGuiApp(BaseWindow):
         )
         self.status_text_lbl.pack(side=LEFT)
 
-        # --- Console Output Live ---
         log_box = ttk.LabelFrame(main_pad, text="  Output Elaborazione  ", padding=8)
         log_box.pack(fill=BOTH, expand=True)
 
@@ -1892,7 +1905,6 @@ class BahsGuiApp(BaseWindow):
         grid_wrap.columnconfigure(0, weight=1, uniform="adv_col")
         grid_wrap.columnconfigure(1, weight=1, uniform="adv_col")
 
-        # --- Riga 0, Col 0: Step 03 ---
         ts_box = ttk.LabelFrame(grid_wrap, padding=8)
         ts_box.grid(row=0, column=0, sticky="nsew", padx=(0, 5), pady=(0, 6))
         self._build_adv_step_header(
@@ -1916,7 +1928,6 @@ class BahsGuiApp(BaseWindow):
             ("Velocità", "Moltiplica la velocità del player OpenCV", "1.0, 2.0, 4.0"),
         ])
 
-        # --- Riga 0, Col 1: Step 04 ---
         split_box = ttk.LabelFrame(grid_wrap, padding=8)
         split_box.grid(row=0, column=1, sticky="nsew", padx=(5, 0), pady=(0, 6))
         self._build_adv_step_header(
@@ -1936,7 +1947,6 @@ class BahsGuiApp(BaseWindow):
             ("Prima / Dopo (s)", "Secondi di anticipo (>= 0.0, def. 3.0) e coda (> 0.0, def. 3.0) sul timestamp", "0.0 - 20.0"),
         ])
 
-        # --- Riga 1, Col 0..1: Step 05 YOLO ---
         yolo_box = ttk.LabelFrame(grid_wrap, padding=8)
         yolo_box.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(0, 6))
         self._build_adv_step_header(
@@ -1971,7 +1981,6 @@ class BahsGuiApp(BaseWindow):
             ("Imgsz", "Risoluzione inferenza YOLO per il rilevamento del pallone", "320 - 1920 o 'auto' (def. 1280)"),
         ])
 
-        # --- Riga 2, Col 0: Step 06 ---
         merge_box = ttk.LabelFrame(grid_wrap, padding=8)
         merge_box.grid(row=2, column=0, sticky="nsew", padx=(0, 5))
         self._build_adv_step_header(
@@ -2020,7 +2029,6 @@ class BahsGuiApp(BaseWindow):
             ("Flash canestro", "Applicabile a qualsiasi effetto (o preset basket_flash); incluso nel nome .mp4", "0.12s flash bianco"),
         ])
 
-        # --- Riga 2, Col 1: Step 11 ---
         overlay_box = ttk.LabelFrame(grid_wrap, padding=8)
         overlay_box.grid(row=2, column=1, sticky="nsew", padx=(5, 0))
         self._build_adv_step_header(
@@ -2257,6 +2265,8 @@ class BahsGuiApp(BaseWindow):
                 "--alpha", self.alpha_var.get().strip() or "0.10",
                 "--gap-frames", self.gap_var.get().strip() or "60",
                 "--imgsz", self.imgsz_var.get().strip() or "1280",
+                "--before", self.before_var.get().strip() or "3.0",
+                "--after", self.after_var.get().strip() or "3.0",
             ])
         elif script_name == "06_BAHS_merge-clips-ALL.py":
             chosen_tr = self.transition_var.get().strip() or "fade"
@@ -2411,6 +2421,20 @@ class BahsGuiApp(BaseWindow):
 
     def _start_single_step(self, script_name: str) -> None:
         base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
+        if script_name == "05_BAHS_convert-clips-REEL.py":
+            tipo_raw = self._effective_tipo()
+            if not self._has_1080p_clips(base_dir, tipo_raw):
+                plan: list[tuple[str, bool]] = []
+                if not has_valid_timestamps(base_dir / "OUT" / "timestamps.txt"):
+                    plan.append(("03_BAHS_identify-timestamps-ALL.py", False))
+                plan.append(("05_BAHS_convert-clips-REEL.py", True))
+                self._append_log(
+                    "[GUI] Clip 1080P non trovate in OUT/: lo step 05 invocherà automaticamente lo step 04 prima della conversione REEL.\n"
+                )
+                commands = [(s, self._build_script_cmd(base_dir, s, auto=a)) for s, a in plan]
+                self._begin_worker(commands)
+                return
+
         is_interactive = script_name == "03_BAHS_identify-timestamps-ALL.py"
         cmd = self._build_script_cmd(base_dir, script_name, auto=not is_interactive)
         self._begin_worker([(script_name, cmd)])
