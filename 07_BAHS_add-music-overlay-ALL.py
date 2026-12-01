@@ -1,5 +1,4 @@
 import os
-import re
 import sys
 import logging
 import argparse
@@ -21,6 +20,8 @@ from bahs_core import (
     compute_system_resources,
     enable_ansi_console,
     ensure_project_dirs,
+    extract_stage_effect,
+    find_stage_candidates,
     normalize_format,
     sanitize_slug,
     setup_step_logger,
@@ -34,13 +35,6 @@ MUSIC_FADE_OUT_SEC = 1.0
 
 def is_non_highlights_mode(tipo_raw: str) -> bool:
     return tipo_raw.strip().upper() != "HIGHLIGHTS"
-
-
-def extract_fade_flag(video_path: Path, default_fade: bool = True) -> bool:
-    match = re.search(r"_with_(nofade|fade)(?:_|\.mp4$)", video_path.name, re.IGNORECASE)
-    if match:
-        return match.group(1).lower() == "fade"
-    return default_fade
 
 
 def probe_media_info(video_path: Path) -> tuple[int, bool]:
@@ -152,18 +146,14 @@ def select_input_video(
                 return cand
         return None
 
-    candidates = [
-        tmp_dir / build_stage_name(tipo_slug, fmt_slug, fade=True),
-        final_dir / build_stage_name(tipo_slug, fmt_slug, fade=True),
-        tmp_dir / build_stage_name(tipo_slug, fmt_slug, fade=False),
-        final_dir / build_stage_name(tipo_slug, fmt_slug, fade=False),
-    ]
-    existing: list[Path] = []
-    seen: set[Path] = set()
-    for p in candidates:
-        if p.is_file() and p.resolve() not in seen:
-            existing.append(p)
-            seen.add(p.resolve())
+    existing = find_stage_candidates(
+        [tmp_dir, final_dir],
+        tipo_slug,
+        fmt_slug,
+        music=False,
+        text=False,
+        logo=False,
+    )
 
     if not existing:
         return None
@@ -246,12 +236,12 @@ def main() -> None:
         logger.error(f"[{SCRIPT_NAME}] {msg}")
         sys.exit(1)
 
-    fade_flag = extract_fade_flag(in_video, default_fade=True)
-    stage_name = build_stage_name(tipo_slug, fmt_slug, fade=fade_flag, music=True)
+    fade_flag, effect_slug = extract_stage_effect(in_video, default_fade=True)
+    stage_name = build_stage_name(tipo_slug, fmt_slug, fade=fade_flag, music=True, effect_slug=effect_slug)
     out_file = dirs["final"] / stage_name
     tmp_out_file = dirs["tmp"] / f"{out_file.stem}_{os.getpid()}.part.mp4"
 
-    logger.info(f"[{SCRIPT_NAME}] Video input='{in_video}' | fade={fade_flag} | out_file='{out_file}'")
+    logger.info(f"[{SCRIPT_NAME}] Video input='{in_video}' | fade={fade_flag} | effect='{effect_slug}' | out_file='{out_file}'")
 
     azione = gestione_file_esistente(out_file, args.auto, logger)
     if azione == "abort":

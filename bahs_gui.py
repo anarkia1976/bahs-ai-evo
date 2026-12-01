@@ -44,6 +44,7 @@ from bahs_core import (
     ensure_project_dirs,
     has_valid_timestamps,
     normalize_format,
+    setup_step_logger,
 )
 
 DEFAULT_ICON_PACK = "lucide"
@@ -51,6 +52,30 @@ DEFAULT_ICON_PACK = "lucide"
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 FONT_EXTS = {".ttf", ".otf", ".ttc", ".woff", ".woff2"}
 MUSIC_EXTS = {".mp3", ".wav", ".aac", ".m4a", ".ogg", ".flac"}
+
+TRANSITION_CHOICES = [
+    "fade",
+    "fadeblack",
+    "fadewhite",
+    "slideleft",
+    "slideright",
+    "slideup",
+    "slidedown",
+    "wipeleft",
+    "wiperight",
+    "wipeup",
+    "wipedown",
+    "smoothleft",
+    "smoothright",
+    "circlecrop",
+    "rectcrop",
+    "zoomin",
+    "diagtl",
+    "diagtr",
+    "radial",
+    "cycle_mix",
+    "basket_flash",
+]
 
 # (script_name, badge_code, badge_color, title, description, is_interactive)
 ALL_STEP_SCRIPTS = [
@@ -190,15 +215,18 @@ class BahsGuiApp(BaseWindow):
         self.ts_speed_var = tk.StringVar(value="1.0")
         self.before_var = tk.StringVar(value="3.0")
         self.after_var = tk.StringVar(value="3.0")
-        self.model_var = tk.StringVar(value="yolo26l.pt")
+        self.model_var = tk.StringVar(value="yolo26x.pt")
         self.device_var = tk.StringVar(value="auto")
-        self.conf_var = tk.StringVar(value="0.50")
-        self.alpha_var = tk.StringVar(value="0.25")
-        self.gap_var = tk.StringVar(value="35")
-        self.imgsz_var = tk.StringVar(value="960")
+        self.conf_var = tk.StringVar(value="0.40")
+        self.alpha_var = tk.StringVar(value="0.10")
+        self.gap_var = tk.StringVar(value="60")
+        self.imgsz_var = tk.StringVar(value="1280")
+        self.transition_var = tk.StringVar(value="fade")
+        self.flash_var = tk.BooleanVar(value=False)
         self.no_fade_var = tk.BooleanVar(value=False)
         self.duration_var = tk.StringVar(value="15.0")
 
+        self.gui_log_file: Path | None = None
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.status_queue: queue.Queue[tuple[str, int | None, int | None]] = queue.Queue()
         self.current_proc: subprocess.Popen | None = None
@@ -277,6 +305,8 @@ class BahsGuiApp(BaseWindow):
             "alpha": self.alpha_var.get(),
             "gap": self.gap_var.get(),
             "imgsz": self.imgsz_var.get(),
+            "transition": self.transition_var.get(),
+            "flash": bool(self.flash_var.get()),
             "no_fade": bool(self.no_fade_var.get()),
             "duration": self.duration_var.get(),
         }
@@ -366,6 +396,10 @@ class BahsGuiApp(BaseWindow):
                 self.gap_var.set(str(data["gap"]))
             if "imgsz" in data:
                 self.imgsz_var.set(str(data["imgsz"]))
+            if "transition" in data and str(data["transition"]) in TRANSITION_CHOICES:
+                self.transition_var.set(str(data["transition"]))
+            if "flash" in data:
+                self.flash_var.set(bool(data["flash"]))
             if "no_fade" in data:
                 self.no_fade_var.set(bool(data["no_fade"]))
             if "duration" in data:
@@ -377,6 +411,220 @@ class BahsGuiApp(BaseWindow):
         self._stop_music_playback()
         self._save_settings()
         self.destroy()
+
+    def _draw_fallback_icon_pil(self, name: str, color: str, size: int):
+        if not HAS_PIL:
+            return None
+        s = max(12, int(size))
+        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        rgb = _hex_to_rgb(color) + (255,)
+        stroke = max(1, round(s / 10))
+        pad = max(1, round(s * 0.12))
+        x0, y0, x1, y1 = pad, pad, s - 1 - pad, s - 1 - pad
+        w = max(4, x1 - x0)
+        h = max(4, y1 - y0)
+        cx = (x0 + x1) / 2.0
+        cy = (y0 + y1) / 2.0
+
+        icon_key = name.strip().lower().replace("-", "_")
+
+        if icon_key in {"play_arrow", "play", "play_circle"}:
+            if icon_key == "play_circle":
+                draw.ellipse([x0, y0, x1, y1], outline=rgb, width=stroke)
+                inset = max(2, round(w * 0.28))
+                pts = [
+                    (x0 + inset + stroke * 0.4, y0 + inset),
+                    (x0 + inset + stroke * 0.4, y1 - inset),
+                    (x1 - inset + stroke * 0.4, cy),
+                ]
+            else:
+                pts = [
+                    (x0 + w * 0.18, y0 + h * 0.12),
+                    (x0 + w * 0.18, y1 - h * 0.12),
+                    (x1 - w * 0.08, cy),
+                ]
+            draw.polygon(pts, fill=rgb)
+        elif icon_key in {"stop", "square"}:
+            inset = max(1, round(w * 0.16))
+            draw.rounded_rectangle(
+                [x0 + inset, y0 + inset, x1 - inset, y1 - inset],
+                radius=max(1, stroke),
+                fill=rgb,
+            )
+        elif icon_key in {"movie", "film", "video"}:
+            draw.rounded_rectangle(
+                [x0, y0 + h * 0.08, x1, y1 - h * 0.08],
+                radius=max(1, stroke * 1.5),
+                outline=rgb,
+                width=stroke,
+            )
+            bar_y = y0 + h * 0.30
+            draw.line([(x0 + stroke, bar_y), (x1 - stroke, bar_y)], fill=rgb, width=stroke)
+            for frac in (0.33, 0.66):
+                px = x0 + w * frac
+                draw.line([(px, y0 + h * 0.08 + stroke), (px, bar_y)], fill=rgb, width=stroke)
+            tri = [
+                (cx - w * 0.12, bar_y + h * 0.14),
+                (cx - w * 0.12, y1 - h * 0.22),
+                (cx + w * 0.20, (bar_y + y1 - h * 0.08) / 2.0),
+            ]
+            draw.polygon(tri, fill=rgb)
+        elif icon_key in {"warning", "alert_triangle"}:
+            pts = [
+                (cx, y0 + h * 0.06),
+                (x0, y1 - h * 0.06),
+                (x1, y1 - h * 0.06),
+            ]
+            draw.polygon(pts, outline=rgb)
+            for _ in range(stroke - 1):
+                draw.polygon(pts, outline=rgb)
+            bar_x0 = cx - max(1, stroke * 0.65)
+            bar_x1 = cx + max(1, stroke * 0.65)
+            draw.rectangle([bar_x0, y0 + h * 0.36, bar_x1, y0 + h * 0.66], fill=rgb)
+            r_dot = max(1.0, stroke * 0.75)
+            dot_y = y1 - h * 0.22
+            draw.ellipse([cx - r_dot, dot_y - r_dot, cx + r_dot, dot_y + r_dot], fill=rgb)
+        elif icon_key in {"folder", "folder_open", "create_new_folder"}:
+            tab_y = y0 + h * 0.22
+            tab_x = x0 + w * 0.42
+            draw.line(
+                [(x0, tab_y), (tab_x - w * 0.08, tab_y), (tab_x, y0 + h * 0.10), (x1, y0 + h * 0.10)],
+                fill=rgb,
+                width=stroke,
+            )
+            if icon_key == "folder_open":
+                draw.polygon(
+                    [
+                        (x0, tab_y),
+                        (x1, tab_y),
+                        (x1 - w * 0.08, y1),
+                        (x0 + w * 0.08, y1),
+                    ],
+                    outline=rgb,
+                )
+            else:
+                draw.rounded_rectangle([x0, tab_y, x1, y1], radius=max(1, stroke), outline=rgb, width=stroke)
+            if icon_key == "create_new_folder":
+                plus_cy = (tab_y + y1) / 2.0
+                draw.line([(cx - w * 0.18, plus_cy), (cx + w * 0.18, plus_cy)], fill=rgb, width=stroke)
+                draw.line([(cx, plus_cy - h * 0.16), (cx, plus_cy + h * 0.16)], fill=rgb, width=stroke)
+        elif icon_key == "upload":
+            draw.line([(cx, y1 - h * 0.24), (cx, y0 + h * 0.12)], fill=rgb, width=stroke)
+            draw.polygon(
+                [
+                    (cx, y0 + h * 0.08),
+                    (cx - w * 0.24, y0 + h * 0.34),
+                    (cx + w * 0.24, y0 + h * 0.34),
+                ],
+                fill=rgb,
+            )
+            draw.line([(x0 + w * 0.08, y1 - h * 0.08), (x1 - w * 0.08, y1 - h * 0.08)], fill=rgb, width=stroke)
+        elif icon_key in {"delete", "trash"}:
+            lid_y = y0 + h * 0.22
+            draw.line([(x0 + w * 0.08, lid_y), (x1 - w * 0.08, lid_y)], fill=rgb, width=stroke)
+            draw.line(
+                [
+                    (x0 + w * 0.34, lid_y),
+                    (x0 + w * 0.34, y0 + h * 0.08),
+                    (x1 - w * 0.34, y0 + h * 0.08),
+                    (x1 - w * 0.34, lid_y),
+                ],
+                fill=rgb,
+                width=stroke,
+            )
+            draw.rectangle(
+                [x0 + w * 0.18, lid_y + stroke * 0.5, x1 - w * 0.18, y1 - h * 0.06],
+                outline=rgb,
+                width=stroke,
+            )
+            for fx in (0.38, 0.62):
+                lx = x0 + w * fx
+                draw.line([(lx, lid_y + h * 0.16), (lx, y1 - h * 0.18)], fill=rgb, width=stroke)
+        elif icon_key in {"refresh", "rotate_cw"}:
+            draw.arc(
+                [x0 + w * 0.08, y0 + h * 0.08, x1 - w * 0.08, y1 - h * 0.08],
+                start=35,
+                end=315,
+                fill=rgb,
+                width=stroke,
+            )
+            draw.polygon(
+                [
+                    (x1 - w * 0.06, y0 + h * 0.28),
+                    (x1 - w * 0.28, y0 + h * 0.26),
+                    (x1 - w * 0.10, y0 + h * 0.06),
+                ],
+                fill=rgb,
+            )
+        elif icon_key == "description":
+            fold = w * 0.26
+            pts = [
+                (x0 + w * 0.14, y0 + h * 0.06),
+                (x1 - w * 0.14 - fold, y0 + h * 0.06),
+                (x1 - w * 0.14, y0 + h * 0.06 + fold),
+                (x1 - w * 0.14, y1 - h * 0.06),
+                (x0 + w * 0.14, y1 - h * 0.06),
+            ]
+            draw.polygon(pts, outline=rgb)
+            for idx_line, yf in enumerate((0.46, 0.66, 0.82)):
+                ly = y0 + h * yf
+                end_x = x1 - w * (0.28 if idx_line == 2 else 0.26)
+                draw.line([(x0 + w * 0.26, ly), (end_x, ly)], fill=rgb, width=max(1, stroke - 1))
+        elif icon_key in {"cleaning_services", "auto_delete"}:
+            draw.rounded_rectangle(
+                [x0 + w * 0.12, y0 + h * 0.14, x1 - w * 0.12, y1 - h * 0.14],
+                radius=max(1, stroke),
+                outline=rgb,
+                width=stroke,
+            )
+            draw.line([(x0 + w * 0.26, cy), (x1 - w * 0.26, cy)], fill=rgb, width=stroke)
+        elif icon_key == "tune":
+            for yf, xf in ((0.24, 0.34), (0.50, 0.66), (0.76, 0.42)):
+                y_line = y0 + h * yf
+                x_knob = x0 + w * xf
+                draw.line([(x0 + w * 0.08, y_line), (x1 - w * 0.08, y_line)], fill=rgb, width=stroke)
+                r_k = max(2.0, stroke * 1.15)
+                draw.ellipse([x_knob - r_k, y_line - r_k, x_knob + r_k, y_line + r_k], fill=rgb)
+        elif icon_key == "palette":
+            draw.ellipse([x0 + w * 0.06, y0 + h * 0.10, x1 - w * 0.06, y1 - h * 0.10], outline=rgb, width=stroke)
+            for dx, dy in ((0.34, 0.34), (0.62, 0.34), (0.34, 0.62), (0.62, 0.62)):
+                px, py = x0 + w * dx, y0 + h * dy
+                r_d = max(1.2, stroke * 0.75)
+                draw.ellipse([px - r_d, py - r_d, px + r_d, py + r_d], fill=rgb)
+        elif icon_key == "memory":
+            draw.rounded_rectangle(
+                [x0 + w * 0.18, y0 + h * 0.18, x1 - w * 0.18, y1 - h * 0.18],
+                radius=max(1, stroke),
+                outline=rgb,
+                width=stroke,
+            )
+            draw.rectangle([x0 + w * 0.34, y0 + h * 0.34, x1 - w * 0.34, y1 - h * 0.34], fill=rgb)
+            for frac in (0.30, 0.50, 0.70):
+                p = w * frac
+                draw.line([(x0 + p, y0 + h * 0.04), (x0 + p, y0 + h * 0.18)], fill=rgb, width=stroke)
+                draw.line([(x0 + p, y1 - h * 0.18), (x0 + p, y1 - h * 0.04)], fill=rgb, width=stroke)
+                draw.line([(x0 + h * 0.04, y0 + p), (x0 + w * 0.18, y0 + p)], fill=rgb, width=stroke)
+                draw.line([(x1 - w * 0.18, y0 + p), (x1 - h * 0.04, y0 + p)], fill=rgb, width=stroke)
+        else:
+            draw.rounded_rectangle([x0, y0, x1, y1], radius=max(2, s // 4), fill=rgb)
+
+        return ImageTk.PhotoImage(img)
+
+    def _extract_tk_icon_image(self, icon_obj) -> tk.PhotoImage | None:
+        if icon_obj is None:
+            return None
+        if isinstance(icon_obj, tk.PhotoImage):
+            return icon_obj
+        for attr in ("image", "photo", "photo_image", "tk_image", "icon", "_image", "_photo"):
+            val = getattr(icon_obj, attr, None)
+            if isinstance(val, tk.PhotoImage):
+                return val
+            if val is not None:
+                nested = getattr(val, "image", None)
+                if isinstance(nested, tk.PhotoImage):
+                    return nested
+        return None
 
     def _get_ui_icon(
         self,
@@ -392,27 +640,20 @@ class BahsGuiApp(BaseWindow):
         img: tk.PhotoImage | None = None
 
         if HAS_TK_ICONS and MaterialIcon is not None:
-            for candidate in (name, name.replace("_", "-"), name.replace("-", "_")):
+            candidates = list(dict.fromkeys([name, name.replace("_", "-"), name.replace("-", "_")]))
+            for candidate in candidates:
                 try:
                     icon_obj = MaterialIcon(candidate, size=size, color=color)
-                    img = getattr(icon_obj, "image", None)
-                    if img is not None:
+                    candidate_img = self._extract_tk_icon_image(icon_obj)
+                    if candidate_img is not None:
+                        img = candidate_img
                         break
                 except Exception:
-                    img = None
+                    continue
 
         if img is None and HAS_PIL:
             try:
-                pil_img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-                draw = ImageDraw.Draw(pil_img)
-                rgb = _hex_to_rgb(color) + (255,)
-                pad = max(2, size // 6)
-                draw.rounded_rectangle(
-                    [pad, pad, size - pad, size - pad],
-                    radius=max(2, size // 4),
-                    fill=rgb,
-                )
-                img = ImageTk.PhotoImage(pil_img)
+                img = self._draw_fallback_icon_pil(name=name, color=color, size=size)
             except Exception:
                 img = None
 
@@ -874,8 +1115,11 @@ class BahsGuiApp(BaseWindow):
         if not confirm:
             return
 
+        active_log_resolved = self.gui_log_file.resolve() if self.gui_log_file is not None else None
+        skipped_active_log = False
         targets = ["TMP", "OUT", "FINAL", "LOG"]
         cleaned_count = 0
+
         for sub in targets:
             d = root / sub
             if not d.is_dir():
@@ -883,6 +1127,9 @@ class BahsGuiApp(BaseWindow):
                 continue
             for item in d.iterdir():
                 try:
+                    if active_log_resolved is not None and item.resolve() == active_log_resolved:
+                        skipped_active_log = True
+                        continue
                     if item.is_dir():
                         shutil.rmtree(item)
                     else:
@@ -892,7 +1139,10 @@ class BahsGuiApp(BaseWindow):
                     self._append_log(f"[CLEAN][WARN] Impossibile rimuovere {item.name}: {exc}\n")
             d.mkdir(parents=True, exist_ok=True)
 
-        self._append_log(f"[CLEAN] Pulizia completata ({cleaned_count} elementi rimossi da TMP/, OUT/, FINAL/, LOG/).\n")
+        msg = f"[CLEAN] Pulizia completata ({cleaned_count} elementi rimossi da TMP/, OUT/, FINAL/, LOG/)."
+        if skipped_active_log and self.gui_log_file is not None:
+            msg += f" Saltato log attivo: {self.gui_log_file.name}."
+        self._append_log(msg + "\n")
 
     def _find_extra_logo(self, base_dir: Path) -> Path | None:
         extra_dir = base_dir / "EXTRA"
@@ -1712,13 +1962,13 @@ class BahsGuiApp(BaseWindow):
         ttk.Combobox(
             yolo_ctrls,
             textvariable=self.imgsz_var,
-            values=["960", "640", "1280", "auto"],
+            values=["1280", "960", "640", "auto"],
             width=7,
         ).pack(side=LEFT, padx=(4, 0))
         self._add_param_guide(yolo_box, [
-            ("Modello / Device", "Pesi YOLO in EXTRA/MODEL/ (.pt, .onnx, .engine) e dispositivo inferenza", "auto, cpu, cuda:0, 0"),
-            ("Conf / Alpha / Gap", "Confidenza pallone (0.01-1.0, def. 0.50), fluidità camera (0.05-1.0, def. 0.25), frame interpolati (>= 1, def. 35)", "default: 0.50 / 0.25 / 35"),
-            ("Imgsz", "Risoluzione inferenza YOLO per il rilevamento del pallone", "320 - 1920 o 'auto' (def. 960)"),
+            ("Modello / Device", "Pesi YOLO in EXTRA/MODEL/ (.pt, .onnx, .engine, def. yolo26x.pt) e dispositivo inferenza", "auto, cpu, cuda:0, 0"),
+            ("Conf / Alpha / Gap", "Confidenza pallone (0.01-1.0, def. 0.40), fluidità camera (0.05-1.0, def. 0.10), frame interpolati (>= 1, def. 60)", "default: 0.40 / 0.10 / 60"),
+            ("Imgsz", "Risoluzione inferenza YOLO per il rilevamento del pallone", "320 - 1920 o 'auto' (def. 1280)"),
         ])
 
         # --- Riga 2, Col 0: Step 06 ---
@@ -1729,25 +1979,45 @@ class BahsGuiApp(BaseWindow):
             "06",
             "#10b981",
             "Unisci Clip",
-            "Gestione delle dissolvenze incrociate tra clip consecutive",
+            "Effetto di transizione tra clip, flash bianco e nome file finale",
         )
         merge_ctrls = ttk.Frame(merge_box)
         merge_ctrls.pack(fill=X, padx=(38, 0))
+        ttk.Label(merge_ctrls, text="Effetto:").pack(side=LEFT)
+        ttk.Combobox(
+            merge_ctrls,
+            textvariable=self.transition_var,
+            values=TRANSITION_CHOICES,
+            state="readonly",
+            width=13,
+        ).pack(side=LEFT, padx=(6, 10))
         if HAS_TTKB:
             ttk.Checkbutton(
                 merge_ctrls,
-                text="Disattiva fade tra clip (06 --no-fade)",
+                text="Flash canestro",
+                variable=self.flash_var,
+                bootstyle="round-toggle",
+            ).pack(side=LEFT, padx=(0, 10))
+            ttk.Checkbutton(
+                merge_ctrls,
+                text="No fade",
                 variable=self.no_fade_var,
                 bootstyle="round-toggle",
             ).pack(side=LEFT)
         else:
             ttk.Checkbutton(
                 merge_ctrls,
-                text="Disattiva fade tra clip (06 --no-fade)",
+                text="Flash canestro",
+                variable=self.flash_var,
+            ).pack(side=LEFT, padx=(0, 10))
+            ttk.Checkbutton(
+                merge_ctrls,
+                text="No fade",
                 variable=self.no_fade_var,
             ).pack(side=LEFT)
         self._add_param_guide(merge_box, [
-            ("Disattiva fade", "Concat diretto senza transizioni xfade/acrossfade", "True / False (def. False)"),
+            ("cycle_mix", "Transizioni diverse clip per clip a rotazione", "slideleft, wipeleft, smoothleft, zoomin, slideright"),
+            ("Flash canestro", "Applicabile a qualsiasi effetto (o preset basket_flash); incluso nel nome .mp4", "0.12s flash bianco"),
         ])
 
         # --- Riga 2, Col 1: Step 11 ---
@@ -1875,6 +2145,7 @@ class BahsGuiApp(BaseWindow):
         chosen = filedialog.askdirectory(initialdir=self.base_dir_var.get() or ".")
         if chosen:
             self._stop_music_playback()
+            self.gui_log_file = None
             self.base_dir_var.set(chosen)
             self._load_settings()
             self._on_tipo_changed()
@@ -1920,6 +2191,14 @@ class BahsGuiApp(BaseWindow):
         self.log_text.configure(state=DISABLED)
         if not (self.worker_thread and self.worker_thread.is_alive()):
             self._set_status_state("pronto")
+        self._append_log("[GUI] Log pulito.\n")
+        try:
+            root = Path(self.base_dir_var.get().strip() or ".").resolve()
+            logger, log_file = setup_step_logger(root / "LOG", "BAHS_GUI")
+            self.gui_log_file = log_file
+            logger.info("[BAHS_GUI] Log pulito dall'utente.")
+        except Exception as exc:
+            self._append_log(f"[GUI][WARN] Impossibile scrivere l'evento su file di log: {exc}\n")
 
     def _append_log(self, text: str) -> None:
         self.log_queue.put(text)
@@ -1972,15 +2251,20 @@ class BahsGuiApp(BaseWindow):
             cmd.extend(["--before", self.before_var.get().strip() or "3.0", "--after", self.after_var.get().strip() or "3.0"])
         elif script_name == "05_BAHS_convert-clips-REEL.py":
             cmd.extend([
-                "--model", self.model_var.get().strip() or "yolo26l.pt",
+                "--model", self.model_var.get().strip() or "yolo26x.pt",
                 "--device", self.device_var.get().strip() or "auto",
-                "--conf", self.conf_var.get().strip() or "0.50",
-                "--alpha", self.alpha_var.get().strip() or "0.25",
-                "--gap-frames", self.gap_var.get().strip() or "35",
-                "--imgsz", self.imgsz_var.get().strip() or "960",
+                "--conf", self.conf_var.get().strip() or "0.40",
+                "--alpha", self.alpha_var.get().strip() or "0.10",
+                "--gap-frames", self.gap_var.get().strip() or "60",
+                "--imgsz", self.imgsz_var.get().strip() or "1280",
             ])
-        elif script_name == "06_BAHS_merge-clips-ALL.py" and self.no_fade_var.get():
-            cmd.append("--no-fade")
+        elif script_name == "06_BAHS_merge-clips-ALL.py":
+            chosen_tr = self.transition_var.get().strip() or "fade"
+            cmd.extend(["--transition", chosen_tr])
+            if self.flash_var.get():
+                cmd.append("--flash")
+            if self.no_fade_var.get():
+                cmd.append("--no-fade")
         elif script_name == "11_BAHS_add-text-logo-overlay-ALL.py":
             cmd.extend(["--duration", self.duration_var.get().strip() or "15.0"])
 

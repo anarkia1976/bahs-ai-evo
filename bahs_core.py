@@ -278,6 +278,15 @@ def normalize_format(fmt: str | None) -> str:
     return val if val in ALLOWED_FORMATS else DEFAULT_FORMAT
 
 
+def build_effect_slug(transition: str | None = None, flash: bool = False, fade: bool = True) -> str:
+    if not fade:
+        return "nofade"
+    tr = sanitize_slug((transition or "fade").strip().lower(), fallback="fade").lower()
+    if flash and tr != "basket_flash":
+        return f"{tr}_flash"
+    return tr
+
+
 def build_stage_name(
     tipo_slug: str,
     fmt_slug: str,
@@ -285,8 +294,12 @@ def build_stage_name(
     music: bool = False,
     text: bool = False,
     logo: bool = False,
+    effect_slug: str | None = None,
 ) -> str:
-    parts = [tipo_slug, normalize_format(fmt_slug), "with", "fade" if fade else "nofade"]
+    eff = sanitize_slug(effect_slug, fallback="fade").lower() if effect_slug else ("fade" if fade else "nofade")
+    if not fade:
+        eff = "nofade"
+    parts = [tipo_slug, normalize_format(fmt_slug), "with", eff]
     if music:
         parts.append("music")
     if text:
@@ -294,6 +307,80 @@ def build_stage_name(
     if logo:
         parts.append("logo")
     return "_".join(parts) + ".mp4"
+
+
+def extract_stage_effect(video_path: Path, default_fade: bool = True) -> tuple[bool, str]:
+    stem = video_path.stem
+    m = re.search(r"_with_(.+?)(?:_music)?(?:_text)?(?:_logo)?$", stem, re.IGNORECASE)
+    if m:
+        eff = m.group(1).strip().lower()
+        return (eff != "nofade"), eff
+    return default_fade, ("fade" if default_fade else "nofade")
+
+
+def find_stage_candidates(
+    dirs_to_search: list[Path],
+    tipo_slug: str,
+    fmt_slug: str,
+    music: bool | None = None,
+    text: bool = False,
+    logo: bool = False,
+) -> list[Path]:
+    fmt_norm = normalize_format(fmt_slug)
+    prefix = f"{tipo_slug}_{fmt_norm}_with_"
+    suffix_parts: list[str] = []
+    if music is True:
+        suffix_parts.append("music")
+    if text:
+        suffix_parts.append("text")
+    if logo:
+        suffix_parts.append("logo")
+    expected_tail = ("_" + "_".join(suffix_parts) if suffix_parts else "") + ".mp4"
+
+    matches: list[Path] = []
+    seen: set[Path] = set()
+
+    for folder in dirs_to_search:
+        if not folder.is_dir():
+            continue
+        entries = sorted(
+            [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".mp4"],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for p in entries:
+            name_low = p.name.lower()
+            if not name_low.startswith(prefix.lower()):
+                continue
+            if music is None:
+                # Accetta sia con _music che senza _music (priorita' a _music sotto)
+                if not name_low.endswith(".mp4"):
+                    continue
+                if not text and "_text" in name_low:
+                    continue
+                if not logo and "_logo" in name_low:
+                    continue
+            else:
+                if not name_low.endswith(expected_tail.lower()):
+                    continue
+                if music is False and "_music" in name_low:
+                    continue
+                if not text and "_text" in name_low:
+                    continue
+                if not logo and "_logo" in name_low:
+                    continue
+
+            resolved = p.resolve()
+            if resolved not in seen:
+                matches.append(p)
+                seen.add(resolved)
+
+    if music is None:
+        matches.sort(
+            key=lambda p: ("_music" in p.name.lower(), p.stat().st_mtime),
+            reverse=True,
+        )
+    return matches
 
 
 def build_reel_clip_name(clip_path: Path, tipo_slug: str) -> str:

@@ -1,27 +1,33 @@
 import os
 import re
 import sys
-import math
+import json
+import time
 import shutil
 import logging
 import argparse
-import warnings
 import threading
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
 import cv2
-import torch
+import numpy as np
 from tqdm import tqdm
-from ultralytics import YOLO
 
 from bahs_core import (
+    BOLD,
+    CYAN,
+    DIM,
+    GREEN,
+    MAGENTA,
     MODEL_EXTS,
     RED,
-    YELLOW,
     RESET,
+    YELLOW,
     build_reel_clip_name,
     check_ffmpeg_tools,
+    cleanup_temp_paths,
     compute_system_resources,
     detect_gpu_and_encoder,
     enable_ansi_console,
@@ -32,809 +38,542 @@ from bahs_core import (
 )
 
 SCRIPT_NAME = "05_BAHS_convert-clips-REEL"
+TARGET_W = 1080
+TARGET_H = 1920
+ASPECT_RATIO = TARGET_W / TARGET_H
+MAX_LINE_WIDTH = 80
+
+DEFAULT_MODEL = "yolo26x.pt"
+DEFAULT_DEVICE = "auto"
+DEFAULT_CONF = 0.40
+DEFAULT_ALPHA = 0.10
+DEFAULT_GAP_FRAMES = 60
 DEFAULT_IMGSZ = 1280
-COCO_SPORTS_BALL_CLASS = 32
-BALL_KEYWORDS = ("sports ball", "basketball", "ball")
-UNIFORM_CLIP_RE = re.compile(r"^.+_(?:1080P|REEL)_clip_\d{2}_(?:\d{1,2}-)?\d{1,2}-\d{2}\.mp4$", re.IGNORECASE)
-LEGACY_CLIP_RE = re.compile(r"^canestro_\d{2}_(?:\d{1,2}-)?\d{1,2}-\d{2}(?:_[A-Za-z0-9_-]+)?\.mp4$", re.IGNORECASE)
-TIMESTAMP_SUFFIX_RE = re.compile(r"_(?:\d{1,2}-)?\d{1,2}-\d{2}(?:_[A-Za-z0-9_-]+)?$", re.IGNORECASE)
+
+# Classi COCO rilevanti per il basket:
+# 32 = sports ball (pallone), 0 = person (giocatori)
+BALL_CLASS_ID = 32
+PERSON_CLASS_ID = 0
+
+os.environ.setdefault("YOLO_VERBOSE", "False")
+
+_MODEL_LOCK = threading.Lock()
+_LOADED_MODELS: dict[tuple[str, str], object] = {}
 
 
-def resolve_imgsz_arg(raw_imgsz: str | int | None, fallback_imgsz: int = DEFAULT_IMGSZ, logger: logging.Logger | None = None) -> int:
-    default_val = max(32, int(fallback_imgsz))
-    if raw_imgsz is None:
-        return default_val
-    txt = str(raw_imgsz).strip().lower()
-    if not txt or txt in {"auto", "default", "none"}:
-        return default_val
+def format_clip_label(clip_path: Path) -> str:
+    stem = clip_path.stem
+    parts = stem.rsplit("_", 1)
+    if len(parts) == 2 and parts[1].replace("-", "").isdigit() and "-" in parts[1]:
+        return parts[0]
+    return stem
+
+
+def parse_imgsz_arg(val: str | int | None, fallback: int = DEFAULT_IMGSZ) -> int | None:
+    if val is None:
+        return fallback
+    s = str(val).strip().lower()
+    if s in ("", "none", "null", "auto"):
+        return None
     try:
-        val = int(float(txt))
+        n = int(float(s))
+        return max(320, min(1920, n))
     except ValueError:
-        if logger:
-            logger.warning(f"[{SCRIPT_NAME}][IMGSZ] Valore '{raw_imgsz}' non valido, uso default {default_val}.")
-        return default_val
-    if val < 32:
-        if logger:
-            logger.warning(f"[{SCRIPT_NAME}][IMGSZ] Valore {val} < 32 non valido, uso default {default_val}.")
-        return default_val
-    if val % 32 != 0 and logger:
-        logger.info(f"[{SCRIPT_NAME}][IMGSZ] Impostato a {val} (multipli di 32 sono in genere più efficienti).")
-    return val
+        return fallback
 
 
-def short_clip_name(clip_path: Path, tipo_slug: str) -> str:
-    reel_stem = Path(build_reel_clip_name(clip_path, tipo_slug)).stem
-    return TIMESTAMP_SUFFIX_RE.sub("", reel_stem)
+def trova_modello_yolo(model_arg: str, model_dir: Path, logger: logging.Logger) -> Path | None:
+    cand = Path(model_arg)
+    if cand.is_file():
+        return cand.resolve()
+
+    in_model_dir = model_dir / model_arg
+    if in_model_dir.is_file():
+        return in_model_dir.resolve()
+
+    if model_dir.is_dir():
+        found = sorted([
+            p for p in model_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in MODEL_EXTS
+        ])
+        if found:
+            logger.info(f"[{SCRIPT_NAME}] Modello '{model_arg}' non trovato direttamente: uso '{found[0].name}' da EXTRA/MODEL/.")
+            return found[0].resolve()
+
+    return None
 
 
-def trova_clip_sorgente(out_dir: Path, tipo_slug: str) -> list[Path]:
-    prefixes = (f"{tipo_slug}_1080P_clip_", f"{tipo_slug}_REEL_clip_")
-    uniform_matches = sorted([
+def get_yolo_model(model_path: Path, device_str: str, logger: logging.Logger):
+    key = (str(model_path), device_str)
+    with _MODEL_LOCK:
+        mdl = _LOADED_MODELS.get(key)
+        if mdl is None:
+            from ultralytics import YOLO  # type: ignore
+
+            mdl = YOLO(str(model_path))
+            try:
+                mdl.to(device_str)
+            except Exception as exc:
+                logger.warning(f"[{SCRIPT_NAME}] Impossibile spostare modello su '{device_str}' con .to(): {exc}")
+            _LOADED_MODELS[key] = mdl
+        return mdl
+
+
+def trova_clip_1080p(out_dir: Path, tipo_slug: str) -> list[Path]:
+    prefix = f"{tipo_slug}_1080P_clip_"
+    uniform_clips = sorted([
         p for p in out_dir.iterdir()
-        if p.is_file()
-        and p.suffix.lower() == ".mp4"
-        and p.name.startswith(prefixes)
-        and UNIFORM_CLIP_RE.match(p.name)
+        if p.is_file() and p.suffix.lower() == ".mp4" and p.name.startswith(prefix)
     ])
-    if uniform_matches:
-        return uniform_matches
+    if uniform_clips:
+        return uniform_clips
 
     return sorted([
         p for p in out_dir.iterdir()
         if p.is_file()
         and p.suffix.lower() == ".mp4"
-        and tipo_slug.lower() in p.stem.lower()
-        and LEGACY_CLIP_RE.match(p.name)
+        and p.stem.lower().startswith("canestro_")
+        and not p.stem.lower().endswith("_reel")
     ])
 
 
-def log_model_info(model: YOLO, model_path: Path, logger: logging.Logger) -> None:
-    size_mb = model_path.stat().st_size / (1024 * 1024) if model_path.is_file() else 0.0
-    names = model.names if isinstance(model.names, dict) else {}
-    num_classes = len(names)
-    sample_classes = ", ".join(f"{k}:{v}" for k, v in list(names.items())[:10])
-    logger.info(
-        f"[{SCRIPT_NAME}][YOLO-MODEL] file='{model_path.name}' | path='{model_path}' | "
-        f"size={size_mb:.2f} MB | classes={num_classes} | sample=[{sample_classes}]"
-    )
+def probe_video_streams(path: Path) -> dict:
+    info = {
+        "width": 0,
+        "height": 0,
+        "fps": 30.0,
+        "nb_frames": 0,
+        "duration": 0.0,
+        "has_audio": False,
+    }
+    cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height,r_frame_rate,nb_frames", "-of", "json", str(path)]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0 or not res.stdout.strip():
+        return info
+
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return info
+
+    fmt = data.get("format") or {}
+    try:
+        info["duration"] = max(0.0, float(fmt.get("duration") or 0.0))
+    except (TypeError, ValueError):
+        info["duration"] = 0.0
+
+    for st in data.get("streams") or []:
+        ctype = st.get("codec_type")
+        if ctype == "video" and info["width"] == 0:
+            info["width"] = int(st.get("width") or 0)
+            info["height"] = int(st.get("height") or 0)
+            rfr = str(st.get("r_frame_rate") or "30/1")
+            if "/" in rfr:
+                num_s, den_s = rfr.split("/", 1)
+                try:
+                    num_f, den_f = float(num_s), float(den_s)
+                    if den_f > 0:
+                        info["fps"] = num_f / den_f
+                except ValueError:
+                    pass
+            else:
+                try:
+                    info["fps"] = max(1.0, float(rfr))
+                except ValueError:
+                    pass
+            try:
+                info["nb_frames"] = int(st.get("nb_frames") or 0)
+            except (TypeError, ValueError):
+                info["nb_frames"] = 0
+        elif ctype == "audio":
+            info["has_audio"] = True
+
+    if info["nb_frames"] <= 0 and info["duration"] > 0 and info["fps"] > 0:
+        info["nb_frames"] = int(round(info["duration"] * info["fps"]))
+
+    return info
 
 
-def prepare_model_path(model_arg: str, model_dir: Path, base_dir: Path, logger: logging.Logger) -> Path:
-    model_dir.mkdir(parents=True, exist_ok=True)
-    p = Path(model_arg)
-    norm_name = model_arg if (p.is_file() or p.suffix.lower() in MODEL_EXTS) else f"{model_arg.lower()}.pt"
-    model_filename = Path(norm_name).name
-    target = model_dir / model_filename
+def compute_crop_box(center_x: float, frame_w: int, frame_h: int) -> tuple[int, int, int, int]:
+    crop_h = frame_h
+    crop_w = int(round(crop_h * ASPECT_RATIO))
+    if crop_w > frame_w:
+        crop_w = frame_w
+        crop_h = int(round(crop_w / ASPECT_RATIO))
+    crop_w = max(2, crop_w - (crop_w % 2))
+    crop_h = max(2, crop_h - (crop_h % 2))
 
-    if target.is_file() and target.stat().st_size > 0:
-        logger.info(f"[{SCRIPT_NAME}][YOLO-MODEL] Modello locale trovato in '{target}'.")
-        return target
+    half_w = crop_w / 2.0
+    x1 = int(round(center_x - half_w))
+    x1 = max(0, min(frame_w - crop_w, x1))
+    y1 = max(0, (frame_h - crop_h) // 2)
+    return x1, y1, crop_w, crop_h
 
-    src_candidates = [
-        p if p.is_file() else None,
-        base_dir / norm_name,
-        base_dir / model_filename,
-        Path.cwd() / model_filename,
-    ]
-    for cand in src_candidates:
-        if cand and cand.is_file() and cand.stat().st_size > 0 and cand.resolve() != target.resolve():
-            shutil.copy2(cand, target)
-            logger.info(f"[{SCRIPT_NAME}][YOLO-MODEL] Copiato modello '{cand}' in '{target}'.")
-            return target
 
-    logger.info(f"[{SCRIPT_NAME}][YOLO-MODEL] Download modello '{model_filename}' in '{model_dir}'...")
-    YOLO(str(target))
+def detect_centers_in_clip(
+    clip_path: Path,
+    model,
+    device_str: str,
+    conf_thresh: float,
+    imgsz: int | None,
+    gap_frames: int,
+    fallback_w: int,
+    logger: logging.Logger,
+) -> tuple[list[float], dict]:
+    cap = cv2.VideoCapture(str(clip_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Impossibile aprire la clip '{clip_path.name}' con OpenCV.")
 
-    for possible_dl in (model_dir / model_filename, base_dir / model_filename, Path.cwd() / model_filename):
-        if possible_dl.is_file() and possible_dl.stat().st_size > 0 and possible_dl.resolve() != target.resolve():
-            shutil.move(str(possible_dl), str(target))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or fallback_w or 1920)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
+    default_cx = w / 2.0
+
+    raw_ball_centers: dict[int, float] = {}
+    raw_person_centers: dict[int, float] = {}
+
+    frame_idx = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok or frame is None:
             break
 
-    if not target.is_file() or target.stat().st_size == 0:
-        raise FileNotFoundError(f"Modello '{model_filename}' non disponibile in '{model_dir}' dopo il download.")
+        predict_kwargs = {
+            "source": frame,
+            "device": device_str,
+            "conf": conf_thresh,
+            "classes": [BALL_CLASS_ID, PERSON_CLASS_ID],
+            "verbose": False,
+        }
+        if imgsz is not None:
+            predict_kwargs["imgsz"] = imgsz
 
-    logger.info(f"[{SCRIPT_NAME}][YOLO-MODEL] Modello scaricato e pronto in '{target}'.")
-    return target
+        results = model.predict(**predict_kwargs)
+        best_ball_x: float | None = None
+        best_ball_conf = -1.0
+        person_xs: list[tuple[float, float]] = []
 
+        if results:
+            boxes = results[0].boxes
+            if boxes is not None and len(boxes) > 0:
+                xyxy_arr = boxes.xyxy.cpu().numpy()
+                cls_arr = boxes.cls.cpu().numpy().astype(int)
+                conf_arr = boxes.conf.cpu().numpy()
 
-def load_yolo_for_device(model_path: Path, device: str, logger: logging.Logger) -> tuple[YOLO, str]:
-    try:
-        logger.info(f"[{SCRIPT_NAME}][YOLO-MODEL] Caricamento '{model_path.name}' su '{device}'...")
-        m = YOLO(str(model_path))
-        if device.startswith("cuda") and torch.cuda.is_available():
-            try:
-                m.to(device)
-            except Exception as move_err:
-                logger.warning(f"[{SCRIPT_NAME}][GPU] m.to('{device}') avviso: {move_err}")
-        return m, device
-    except Exception as e:
-        if device != "cpu":
-            logger.warning(f"[{SCRIPT_NAME}][GPU-FALLBACK] Caricamento su '{device}' fallito ({e}), ripiego su 'cpu'.")
-            m = YOLO(str(model_path))
-            return m, "cpu"
-        raise
+                for box, cls_id, c_val in zip(xyxy_arr, cls_arr, conf_arr):
+                    x1_b, y1_b, x2_b, y2_b = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+                    cx_b = 0.5 * (x1_b + x2_b)
+                    if cls_id == BALL_CLASS_ID and float(c_val) > best_ball_conf:
+                        best_ball_conf = float(c_val)
+                        best_ball_x = cx_b
+                    elif cls_id == PERSON_CLASS_ID:
+                        area_p = max(1.0, (x2_b - x1_b) * (y2_b - y1_b))
+                        person_xs.append((cx_b, area_p))
 
+        if best_ball_x is not None:
+            raw_ball_centers[frame_idx] = best_ball_x
+        elif person_xs:
+            tot_area = sum(a for _, a in person_xs)
+            raw_person_centers[frame_idx] = sum(x * a for x, a in person_xs) / tot_area
 
-def detect_ball_cls(model: YOLO, logger: logging.Logger) -> tuple[int, str]:
-    names = model.names if isinstance(model.names, dict) else {}
-    for cid, lbl in names.items():
-        if str(lbl).lower().strip() in BALL_KEYWORDS:
-            logger.info(f"[{SCRIPT_NAME}][YOLO-CLASS] Classe target rilevata: ID={int(cid)} ('{lbl}')")
-            return int(cid), str(lbl)
-    fallback_lbl = str(names.get(COCO_SPORTS_BALL_CLASS, "sports ball (default)"))
-    logger.info(f"[{SCRIPT_NAME}][YOLO-CLASS] Uso classe default: ID={COCO_SPORTS_BALL_CLASS} ('{fallback_lbl}')")
-    return COCO_SPORTS_BALL_CLASS, fallback_lbl
+        frame_idx += 1
 
+    cap.release()
 
-def fill_gaps(centers_x: list[float | None], fallback_x: float, max_gap: int = 35) -> list[float]:
-    n = len(centers_x)
-    if n == 0:
-        return []
-    known = [i for i, v in enumerate(centers_x) if v is not None]
-    if not known:
-        return [fallback_x] * n
+    actual_frames = max(frame_idx, total_frames, 1)
+    detected_frames = sorted(raw_ball_centers.keys())
 
-    safe_gap = max(1, int(max_gap))
-    out = [0.0] * n
-    for k in known:
-        out[k] = float(centers_x[k])  # type: ignore[arg-type]
+    # Interpolazione lineare tra rilevamenti pallone entro gap_frames
+    interpolated: dict[int, float] = dict(raw_ball_centers)
+    for i in range(len(detected_frames) - 1):
+        f_start = detected_frames[i]
+        f_end = detected_frames[i + 1]
+        dist = f_end - f_start
+        if 1 < dist <= max(1, gap_frames):
+            x_start = raw_ball_centers[f_start]
+            x_end = raw_ball_centers[f_end]
+            for f_mid in range(f_start + 1, f_end):
+                ratio = (f_mid - f_start) / dist
+                interpolated[f_mid] = x_start + ratio * (x_end - x_start)
 
-    for i in range(n):
-        if centers_x[i] is not None:
-            continue
-        prev_k = max([k for k in known if k < i], default=None)
-        next_k = min([k for k in known if k > i], default=None)
-
-        if prev_k is not None and next_k is not None and (next_k - prev_k - 1) <= safe_gap:
-            r = (i - prev_k) / (next_k - prev_k)
-            out[i] = (1.0 - r) * float(centers_x[prev_k]) + r * float(centers_x[next_k])  # type: ignore[index]
-        elif prev_k is not None:
-            dt = i - prev_k
-            vx = 0.0
-            prev2_k = max([k for k in known if k < prev_k], default=None)
-            if prev2_k is not None and (prev_k - prev2_k) > 0:
-                vx = (float(centers_x[prev_k]) - float(centers_x[prev2_k])) / float(prev_k - prev2_k)  # type: ignore[index]
-            damping = 0.85 ** min(dt, 15)
-            extrap = float(centers_x[prev_k]) + vx * min(dt, 12) * damping  # type: ignore[index]
-            blend = min(1.0, dt / safe_gap)
-            out[i] = (1.0 - blend) * extrap + blend * float(centers_x[prev_k])  # type: ignore[index]
-        elif next_k is not None:
-            out[i] = float(centers_x[next_k])  # type: ignore[index]
+    centers: list[float] = []
+    for f_i in range(actual_frames):
+        if f_i in interpolated:
+            centers.append(interpolated[f_i])
+        elif f_i in raw_person_centers:
+            centers.append(raw_person_centers[f_i])
+        elif centers:
+            centers.append(centers[-1])
         else:
-            out[i] = fallback_x
-    return out
+            centers.append(default_cx)
+
+    stats = {
+        "frames": actual_frames,
+        "ball_detections": len(raw_ball_centers),
+        "interpolated_frames": max(0, len(interpolated) - len(raw_ball_centers)),
+        "person_fallback_frames": len(raw_person_centers),
+    }
+    logger.info(
+        f"[{SCRIPT_NAME}] Tracking '{clip_path.name}' ({w}x{h}, {actual_frames}f): "
+        f"palla={stats['ball_detections']}, interp={stats['interpolated_frames']}, persone={stats['person_fallback_frames']}"
+    )
+    return centers, stats
 
 
-def _gaussian_smooth_1d(vals: list[float], sigma_frames: float) -> list[float]:
-    n = len(vals)
-    if n <= 2 or sigma_frames <= 0.0:
-        return list(vals)
-
-    radius = max(1, int(math.ceil(sigma_frames * 2.5)))
-    weights = [
-        math.exp(-0.5 * (k / sigma_frames) ** 2)
-        for k in range(-radius, radius + 1)
-    ]
-
-    out = [0.0] * n
-    for i in range(n):
-        acc = 0.0
-        w_sum = 0.0
-        lo = max(0, i - radius)
-        hi = min(n - 1, i + radius)
-        for j in range(lo, hi + 1):
-            w = weights[j - i + radius]
-            acc += vals[j] * w
-            w_sum += w
-        out[i] = acc / w_sum if w_sum > 0 else vals[i]
-    return out
-
-
-def smooth_camera_track(
-    vals: list[float],
-    fps: float,
-    crop_w: int,
-    smooth_seconds: float = 0.45,
-    deadzone_ratio: float = 0.07,
-    max_pan_widths_per_sec: float = 0.85,
-) -> list[float]:
-    if not vals:
+def smooth_centers(centers: list[float], alpha: float) -> list[float]:
+    if not centers:
         return []
-    if len(vals) == 1:
-        return [vals[0]]
+    a = max(0.05, min(1.0, float(alpha)))
+    smoothed = [centers[0]]
+    cur = centers[0]
+    for val in centers[1:]:
+        cur = a * val + (1.0 - a) * cur
+        smoothed.append(cur)
+    return smoothed
+
+
+def render_reel_clip(
+    clip_path: Path,
+    tmp_out_file: Path,
+    centers: list[float],
+    frame_w: int,
+    frame_h: int,
+    fps: float,
+    has_audio: bool,
+    encoder: str,
+    preset: str,
+    threads: int,
+    logger: logging.Logger,
+) -> tuple[bool, str]:
+    cap = cv2.VideoCapture(str(clip_path))
+    if not cap.isOpened():
+        return False, f"Impossibile riaprire '{clip_path.name}' per il rendering."
 
     safe_fps = fps if fps and fps > 1.0 else 30.0
-    sigma_frames = max(1.0, smooth_seconds * safe_fps * 0.5)
-    target_track = _gaussian_smooth_1d(vals, sigma_frames=sigma_frames)
+    raw_video_tmp = tmp_out_file.with_name(f"{tmp_out_file.stem}_raw.mp4")
 
-    deadzone_px = max(4.0, crop_w * deadzone_ratio)
-    max_step_px = max(1.0, (crop_w * max_pan_widths_per_sec) / safe_fps)
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(raw_video_tmp), fourcc, safe_fps, (TARGET_W, TARGET_H))
+    if not writer.isOpened():
+        cap.release()
+        return False, f"Impossibile inizializzare VideoWriter per '{raw_video_tmp.name}'."
 
-    cam_x = [target_track[0]]
-    cur_x = target_track[0]
-    cur_vel = 0.0
-
-    for target in target_track[1:]:
-        diff = target - cur_x
-        abs_diff = abs(diff)
-
-        if abs_diff <= deadzone_px:
-            desired_x = cur_x + diff * 0.15
-        else:
-            sign = 1.0 if diff > 0 else -1.0
-            effective_diff = diff - sign * deadzone_px
-            desired_x = cur_x + sign * deadzone_px + effective_diff * 0.65
-
-        desired_step = desired_x - cur_x
-        clamped_step = max(-max_step_px, min(max_step_px, desired_step))
-        cur_vel = 0.75 * cur_vel + 0.25 * clamped_step
-        cur_x += cur_vel
-        cam_x.append(cur_x)
-
-    return cam_x
-
-
-def _release_cuda_cache(device_str: str) -> None:
-    if device_str.startswith("cuda") and torch.cuda.is_available():
-        try:
-            if ":" in device_str:
-                idx = int(device_str.split(":", 1)[1])
-                with torch.cuda.device(idx):
-                    torch.cuda.empty_cache()
-            else:
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
-
-
-def predict_frame_with_fallback(
-    model: YOLO,
-    frame,
-    conf: float,
-    imgsz: int | None,
-    ball_cls_id: int,
-    active_device: str,
-    logger: logging.Logger,
-) -> tuple[list, str]:
-    kwargs = {
-        "conf": conf,
-        "classes": [ball_cls_id],
-        "verbose": False,
-        "device": active_device,
-    }
-    if imgsz:
-        kwargs["imgsz"] = imgsz
-
-    try:
-        return model.predict(frame, **kwargs), active_device
-    except Exception as e:
-        if active_device.startswith("cuda"):
-            _release_cuda_cache(active_device)
-            logger.warning(
-                f"[{SCRIPT_NAME}][GPU-FALLBACK] Erro YOLO su '{active_device}' ({e}), "
-                f"passo definitivamente a 'cpu'."
-            )
-            kwargs["device"] = "cpu"
-            return model.predict(frame, **kwargs), "cpu"
-        raise
-
-
-def build_ffmpeg_pipe_cmd(
-    input_path: Path,
-    tmp_out: Path,
-    fps: float,
-    out_w: int,
-    out_h: int,
-    res: dict,
-    encoder: str,
-    threads_override: int | None = None,
-) -> list[str]:
-    ff_threads = str(threads_override or res["threads"])
-    if encoder == "h264_nvenc":
-        v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p"]
-    elif encoder == "h264_amf":
-        v_args = ["-c:v", "h264_amf", "-quality", "balanced", "-pix_fmt", "yuv420p"]
-    else:
-        v_args = [
-            "-c:v", "libx264",
-            "-preset", res["preset"],
-            "-crf", "20",
-            "-pix_fmt", "yuv420p",
-            "-threads", ff_threads,
-        ]
-
-    return [
-        "ffmpeg",
-        "-loglevel", "error",
-        "-y",
-        "-f", "rawvideo",
-        "-vcodec", "rawvideo",
-        "-pix_fmt", "bgr24",
-        "-s", f"{out_w}x{out_h}",
-        "-r", f"{fps:.6f}",
-        "-i", "-",
-        "-i", str(input_path),
-        "-map", "0:v:0",
-        "-map", "1:a?",
-        *v_args,
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-shortest",
-        "-movflags", "+faststart",
-        str(tmp_out),
-    ]
-
-
-def encode_cropped_video_direct(
-    input_path: Path,
-    tmp_out: Path,
-    smooth_x: list[float],
-    initial_x: float,
-    fps: float,
-    src_w: int,
-    crop_w: int,
-    crop_h: int,
-    out_w: int,
-    out_h: int,
-    res: dict,
-    encoder: str,
-    threads_override: int | None = None,
-) -> tuple[bool, str]:
-    half_w = crop_w / 2.0
-    cmd = build_ffmpeg_pipe_cmd(
-        input_path=input_path,
-        tmp_out=tmp_out,
-        fps=fps,
-        out_w=out_w,
-        out_h=out_h,
-        res=res,
-        encoder=encoder,
-        threads_override=threads_override,
-    )
-
-    cap = cv2.VideoCapture(str(input_path))
-    if not cap.isOpened():
-        return False, f"Impossibile riaprire {input_path.name} per il ritaglio REEL"
-
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-
-    stderr_bytes = b""
+    default_cx = frame_w / 2.0
     idx = 0
-    try:
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            cx = smooth_x[idx] if idx < len(smooth_x) else initial_x
-            x1 = max(0, min(int(round(cx - half_w)), src_w - crop_w))
-            cropped = frame[0:crop_h, x1:x1 + crop_w]
-            resized = cv2.resize(cropped, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
-            if proc.stdin:
-                proc.stdin.write(resized.tobytes())
-            idx += 1
-    except BrokenPipeError:
-        pass
-    finally:
-        cap.release()
-        if proc.stdin:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-        if proc.stderr:
-            stderr_bytes = proc.stderr.read()
-            try:
-                proc.stderr.close()
-            except Exception:
-                pass
-        rc = proc.wait()
+    while True:
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            break
+        cx = centers[idx] if idx < len(centers) else (centers[-1] if centers else default_cx)
+        x1, y1, cw, ch = compute_crop_box(cx, frame_w, frame_h)
+        cropped = frame[y1 : y1 + ch, x1 : x1 + cw]
+        if cropped.shape[1] != TARGET_W or cropped.shape[0] != TARGET_H:
+            resized = cv2.resize(cropped, (TARGET_W, TARGET_H), interpolation=cv2.INTER_LANCZOS4)
+        else:
+            resized = cropped
+        writer.write(resized)
+        idx += 1
 
-    if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
-        return True, ""
-    err_msg = stderr_bytes.decode("utf-8", errors="replace").strip() or f"returncode={rc}"
-    return False, err_msg
+    cap.release()
+    writer.release()
+
+    if not raw_video_tmp.is_file() or raw_video_tmp.stat().st_size == 0:
+        cleanup_temp_paths([raw_video_tmp], logger)
+        return False, f"Rendering OpenCV vuoto per '{clip_path.name}'."
+
+    # Mux finale con FFmpeg (H.264 pulito + audio originale se presente)
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(raw_video_tmp)]
+    if has_audio:
+        cmd.extend(["-i", str(clip_path), "-map", "0:v:0", "-map", "1:a:0?", "-c:a", "aac", "-b:a", "192k"])
+    else:
+        cmd.extend(["-map", "0:v:0", "-an"])
+
+    if encoder == "h264_nvenc":
+        cmd.extend(["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "20", "-pix_fmt", "yuv420p"])
+    elif encoder == "h264_amf":
+        cmd.extend(["-c:v", "h264_amf", "-pix_fmt", "yuv420p"])
+    else:
+        cmd.extend(["-c:v", "libx264", "-crf", "18", "-preset", preset, "-pix_fmt", "yuv420p"])
+
+    cmd.extend(["-threads", str(max(1, threads)), "-movflags", "+faststart", str(tmp_out_file)])
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    cleanup_temp_paths([raw_video_tmp], logger)
+
+    if proc.returncode != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
+        err_msg = proc.stderr.strip() or f"returncode={proc.returncode}"
+        return False, f"Errore mux FFmpeg per '{clip_path.name}': {err_msg}"
+
+    return True, ""
 
 
-def convert_single_clip(
-    input_path: Path,
-    output_path: Path,
-    tmp_dir: Path,
-    model: YOLO,
-    model_path: Path,
-    ball_cls_id: int,
-    ball_cls_name: str,
-    conf: float,
-    imgsz: int | None,
-    alpha: float,
-    gap_frames: int,
-    res: dict,
-    assigned_device: str,
-    ff_encoder: str,
-    logger: logging.Logger,
-    threads_override: int | None = None,
-    out_w: int = 1080,
-    out_h: int = 1920,
-) -> dict:
-    active_device = assigned_device
-    cap = cv2.VideoCapture(str(input_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"Impossibile aprire {input_path}")
-
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    logger.info(
-        f"[{SCRIPT_NAME}][YOLO-TRACK-START] clip='{input_path.name}' | model='{model_path.name}' | "
-        f"device='{active_device}' | cls={ball_cls_id}('{ball_cls_name}') | conf={conf} | "
-        f"imgsz={imgsz or 'native'} | res={src_w}x{src_h}@{fps:.2f}fps | frames_meta={total_frames}"
-    )
-
-    raw_x: list[float | None] = []
-    match_confs: list[float] = []
-    total_boxes_ball = 0
-    last_known_x: float | None = None
-
-    try:
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            results, active_device = predict_frame_with_fallback(
-                model=model,
-                frame=frame,
-                conf=conf,
-                imgsz=imgsz,
-                ball_cls_id=ball_cls_id,
-                active_device=active_device,
-                logger=logger,
-            )
-            best_x = None
-            best_score = -1.0
-            best_c = 0.0
-            for r in results:
-                if r.boxes is None:
-                    continue
-                for box in r.boxes:
-                    cid = int(box.cls[0].item())
-                    if cid != ball_cls_id:
-                        continue
-                    total_boxes_ball += 1
-                    c = float(box.conf[0].item())
-                    x1, _, x2, _ = box.xyxy[0].tolist()
-                    cx_cand = (x1 + x2) / 2.0
-                    if last_known_x is not None:
-                        dist_norm = abs(cx_cand - last_known_x) / max(1.0, float(src_w))
-                        score = c - (0.18 * dist_norm)
-                    else:
-                        score = c
-                    if score > best_score:
-                        best_score = score
-                        best_x = cx_cand
-                        best_c = c
-            if best_x is not None:
-                match_confs.append(best_c)
-                last_known_x = best_x
-            raw_x.append(best_x)
-    finally:
-        cap.release()
-        _release_cuda_cache(active_device)
-
-    analyzed_frames = len(raw_x)
-    matched_frames = len(match_confs)
-    unmatched_frames = analyzed_frames - matched_frames
-    match_ratio = (matched_frames / analyzed_frames * 100.0) if analyzed_frames > 0 else 0.0
-    avg_conf = (sum(match_confs) / matched_frames) if matched_frames > 0 else 0.0
-    max_conf = max(match_confs) if match_confs else 0.0
-    min_conf = min(match_confs) if match_confs else 0.0
-
-    crop_w = min(src_w, int(round(src_h * (out_w / out_h))))
-    crop_h = src_h
-
-    initial_x = raw_x[0] if (raw_x and raw_x[0] is not None) else (
-        next((v for v in raw_x if v is not None), src_w / 2.0)
-    )
-    filled_x = fill_gaps(raw_x, fallback_x=initial_x, max_gap=gap_frames)
-    smooth_seconds = max(0.20, min(1.20, alpha * 1.8))
-    smooth_x = smooth_camera_track(
-        filled_x,
-        fps=fps,
-        crop_w=crop_w,
-        smooth_seconds=smooth_seconds,
-        deadzone_ratio=0.07,
-        max_pan_widths_per_sec=0.85,
-    )
-
-    logger.info(
-        f"[{SCRIPT_NAME}][YOLO-STATS] clip='{input_path.name}' | model='{model_path.name}' | "
-        f"device='{active_device}' | frames={analyzed_frames}/{total_frames} | "
-        f"matches={matched_frames} ({match_ratio:.1f}%) | no_match={unmatched_frames} | "
-        f"ball_boxes={total_boxes_ball} | conf_avg={avg_conf:.3f} "
-        f"(min={min_conf:.3f}, max={max_conf:.3f}) | alpha={alpha} | smooth_s={smooth_seconds:.2f} | gap_max={gap_frames}"
-    )
-
-    tmp_mux = tmp_dir / f"{output_path.stem}_{os.getpid()}_{threading.get_ident()}.part.mp4"
-    used_encoder = ff_encoder
-
-    try:
-        ok_enc, err_enc = encode_cropped_video_direct(
-            input_path=input_path,
-            tmp_out=tmp_mux,
-            smooth_x=smooth_x,
-            initial_x=initial_x,
-            fps=fps,
-            src_w=src_w,
-            crop_w=crop_w,
-            crop_h=crop_h,
-            out_w=out_w,
-            out_h=out_h,
-            res=res,
-            encoder=used_encoder,
-            threads_override=threads_override,
-        )
-
-        if not ok_enc and used_encoder != "libx264":
-            logger.warning(
-                f"[{SCRIPT_NAME}][GPU-FALLBACK] Encoder '{used_encoder}' fallito su {input_path.name}: "
-                f"{err_enc} -> fallback su 'libx264'."
-            )
-            used_encoder = "libx264"
-            tmp_mux.unlink(missing_ok=True)
-            ok_enc, err_enc = encode_cropped_video_direct(
-                input_path=input_path,
-                tmp_out=tmp_mux,
-                smooth_x=smooth_x,
-                initial_x=initial_x,
-                fps=fps,
-                src_w=src_w,
-                crop_w=crop_w,
-                crop_h=crop_h,
-                out_w=out_w,
-                out_h=out_h,
-                res=res,
-                encoder=used_encoder,
-                threads_override=threads_override,
-            )
-
-        if not ok_enc:
-            raise RuntimeError(f"Errore FFmpeg REEL su {input_path.name}: {err_enc}")
-
-        os.replace(tmp_mux, output_path)
-    finally:
-        if tmp_mux.exists():
-            try:
-                tmp_mux.unlink()
-            except Exception:
-                pass
-
-    logger.info(f"[{SCRIPT_NAME}] Convertita clip REEL ({active_device}, {used_encoder}): '{output_path.name}'")
-
-    return {
-        "clip": input_path.name,
-        "frames": analyzed_frames,
-        "matches": matched_frames,
-        "boxes": total_boxes_ball,
-        "conf_sum": sum(match_confs),
-        "conf_max": max_conf,
-    }
+def gestione_file_esistente(out_file: Path, auto: bool, logger: logging.Logger) -> str:
+    if not out_file.is_file() or out_file.stat().st_size == 0:
+        return "overwrite"
+    size_mb = out_file.stat().st_size / (1024 * 1024)
+    logger.warning(f"[{SCRIPT_NAME}] Clip REEL già esistente: '{out_file}' ({size_mb:.1f} MB)")
+    if auto:
+        return "skip"
+    print(f"\n{YELLOW}[!] ATTENZIONE: Clip REEL esistente: 'OUT/{out_file.name}' ({size_mb:.1f} MB){RESET}")
+    print("   1. Sovrascrivi e rigenera")
+    print("   2. Salta (mantieni file esistente)")
+    print("   3. Interrompi script")
+    while True:
+        sc = input("👉 Scelta [INVIO = 2 Salta]: ").strip()
+        if sc in ("", "2"):
+            return "skip"
+        if sc == "1":
+            return "overwrite"
+        if sc == "3":
+            return "abort"
+        print(f"{RED}[!] Scelta non valida.{RESET}")
 
 
 def main() -> None:
     enable_ansi_console()
-    warnings.filterwarnings("ignore", message=".*'half' is deprecated.*", category=UserWarning)
-    logging.getLogger("ultralytics").setLevel(logging.WARNING)
 
-    parser = argparse.ArgumentParser(description=f"{SCRIPT_NAME} - Conversione clip in formato REEL 9:16")
+    parser = argparse.ArgumentParser(description=f"{SCRIPT_NAME} - Conversione clip 1080P in REEL 9:16 con YOLO")
     parser.add_argument("--base-dir", default=".")
     parser.add_argument("--tipo", default="HIGHLIGHTS")
     parser.add_argument("--sottotitolo", default="CAMPIONATO - TEAM vs TEAM")
     parser.add_argument("--formato", default="REEL")
-    parser.add_argument("--model", default="yolo26x.pt")
-    parser.add_argument("--device", default="auto", help="Dispositivo YOLO: auto, cpu, cuda:0, 0,1, cuda:0,cuda:1...")
-    parser.add_argument("--conf", type=float, default=0.40)
-    parser.add_argument("--alpha", type=float, default=0.10)
-    parser.add_argument("--gap-frames", type=int, default=60)
-    parser.add_argument("--imgsz", default=str(DEFAULT_IMGSZ), help="Risoluzione inferenza YOLO (default 960)")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--device", default=DEFAULT_DEVICE)
+    parser.add_argument("--conf", type=float, default=DEFAULT_CONF)
+    parser.add_argument("--alpha", type=float, default=DEFAULT_ALPHA)
+    parser.add_argument("--gap-frames", type=int, default=DEFAULT_GAP_FRAMES)
+    parser.add_argument("--imgsz", default=str(DEFAULT_IMGSZ))
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
 
     base_dir = Path(args.base_dir).resolve()
     dirs = ensure_project_dirs(base_dir, include_model_dir=True)
     logger, log_file = setup_step_logger(dirs["log"], SCRIPT_NAME)
-    gpu_info = detect_gpu_and_encoder(args.device, logger)
-    res = compute_system_resources()
-    imgsz = resolve_imgsz_arg(args.imgsz, fallback_imgsz=DEFAULT_IMGSZ, logger=logger)
+    res = compute_system_resources(profile="reel")
+    gpu_info = detect_gpu_and_encoder(args.device, logger=logger)
+
+    fmt_slug = normalize_format(args.formato)
     tipo_slug = sanitize_slug(args.tipo)
-    _ = normalize_format(args.formato)
+    imgsz_val = parse_imgsz_arg(args.imgsz, fallback=DEFAULT_IMGSZ)
 
     logger.info(
-        f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | model='{args.model}' | "
-        f"devices={gpu_info['yolo_devices']} | ff_encoder='{gpu_info['ff_encoder']}' | "
-        f"imgsz={imgsz} | conf={args.conf} | alpha={args.alpha} | gap_frames={args.gap_frames} | "
-        f"auto={args.auto} | risorse={res}"
+        f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | formato='{fmt_slug}' | "
+        f"model='{args.model}' | device='{gpu_info['primary_device']}' | conf={args.conf} | "
+        f"alpha={args.alpha} | gap_frames={args.gap_frames} | imgsz={imgsz_val} | auto={args.auto}"
     )
 
-    ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=False)
+    ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=True)
     if not ffmpeg_ok:
-        print(f"{RED}[X] [{SCRIPT_NAME}] FFmpeg non trovato nel PATH.{RESET}", file=sys.stderr)
-        logger.error(f"[{SCRIPT_NAME}] FFmpeg non trovato nel PATH.")
+        print(f"{RED}[X] [{SCRIPT_NAME}] FFmpeg o FFprobe non trovati nel PATH.{RESET}", file=sys.stderr)
+        logger.error(f"[{SCRIPT_NAME}] FFmpeg o FFprobe non trovati nel PATH.")
         sys.exit(1)
 
-    clips = trova_clip_sorgente(dirs["out"], tipo_slug)
-    if not clips:
-        print(f"{RED}[X] [{SCRIPT_NAME}] Nessuna clip sorgente per '{tipo_slug}' trovata in 'OUT/'.{RESET}", file=sys.stderr)
-        logger.error(f"[{SCRIPT_NAME}] Nessuna clip sorgente per '{tipo_slug}' trovata in '{dirs['out']}'.")
+    model_path = trova_modello_yolo(args.model, dirs["model"], logger)
+    if not model_path or not model_path.is_file():
+        print(
+            f"{RED}[X] [{SCRIPT_NAME}] Modello YOLO '{args.model}' non trovato in 'EXTRA/MODEL/' ({', '.join(MODEL_EXTS)}).{RESET}",
+            file=sys.stderr,
+        )
+        logger.error(f"[{SCRIPT_NAME}] Modello YOLO '{args.model}' non trovato in '{dirs['model']}'.")
         sys.exit(1)
 
-    logger.info(f"[{SCRIPT_NAME}] Trovate {len(clips)} clip sorgente: {[c.name for c in clips]}")
+    clips_1080 = trova_clip_1080p(dirs["out"], tipo_slug)
+    if not clips_1080:
+        print(f"{RED}[X] [{SCRIPT_NAME}] Nessuna clip 1080P trovata in 'OUT/' per '{tipo_slug}'.{RESET}", file=sys.stderr)
+        logger.error(f"[{SCRIPT_NAME}] Nessuna clip 1080P trovata in '{dirs['out']}' per '{tipo_slug}'.")
+        sys.exit(1)
 
-    existing_reels = [
-        dirs["out"] / build_reel_clip_name(c, tipo_slug)
-        for c in clips
-        if (dirs["out"] / build_reel_clip_name(c, tipo_slug)).is_file()
-        and (dirs["out"] / build_reel_clip_name(c, tipo_slug)).stat().st_size > 0
-        and (dirs["out"] / build_reel_clip_name(c, tipo_slug)).resolve() != c.resolve()
-    ]
+    # Pre-carica il modello una sola volta prima del pool parallelo
+    try:
+        model = get_yolo_model(model_path, gpu_info["primary_device"], logger)
+    except Exception as exc:
+        print(f"{RED}[X] [{SCRIPT_NAME}] Impossibile caricare modello '{model_path.name}': {exc}{RESET}", file=sys.stderr)
+        logger.error(f"[{SCRIPT_NAME}] Errore caricamento modello '{model_path}': {exc}")
+        sys.exit(1)
 
-    overwrite_existing = False
-    if existing_reels and not args.auto:
-        print(f"\n{YELLOW}[!] ATTENZIONE: Trovate {len(existing_reels)} clip REEL già presenti in 'OUT/'.{RESET}")
-        print("   1. Sovrascrivi e riconverti tutte le clip")
-        print("   2. Salta (mantieni clip REEL esistenti)")
-        print("   3. Interrompi script")
-        while True:
-            sc = input("👉 Scelta [INVIO = 2 Salta]: ").strip()
-            if sc in ("", "2"):
-                logger.info(f"[{SCRIPT_NAME}] Scelta utente: mantieni {len(existing_reels)} clip REEL esistenti.")
-                break
-            if sc == "1":
-                overwrite_existing = True
-                logger.info(f"[{SCRIPT_NAME}] Scelta utente: sovrascrittura clip REEL.")
-                break
-            if sc == "3":
-                print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
-                logger.info(f"[{SCRIPT_NAME}] Interrotto dall'utente.")
-                return
-            print(f"{RED}[!] Scelta non valida.{RESET}")
+    active_clips: list[tuple[Path, Path, Path]] = []
+    for clip_p in clips_1080:
+        out_name = build_reel_clip_name(clip_p, tipo_slug)
+        out_p = dirs["out"] / out_name
+        tmp_p = dirs["tmp"] / f"{out_p.stem}_{os.getpid()}.part.mp4"
+        azione = gestione_file_esistente(out_p, args.auto, logger)
+        if azione == "abort":
+            print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
+            return
+        if azione == "skip":
+            logger.info(f"[{SCRIPT_NAME}] Saltata clip esistente '{out_p.name}'.")
+            continue
+        active_clips.append((clip_p, out_p, tmp_p))
 
-    tasks: list[tuple[Path, Path]] = []
-    ok_cnt = err_cnt = 0
-    for clip in clips:
-        out_reel = dirs["out"] / build_reel_clip_name(clip, tipo_slug)
-        if out_reel.is_file() and out_reel.stat().st_size > 0 and out_reel.resolve() != clip.resolve():
-            if args.auto or not overwrite_existing:
-                logger.info(f"[{SCRIPT_NAME}][YOLO-STATS] clip='{clip.name}' | stato=SKIP_EXISTING ('{out_reel.name}')")
-                ok_cnt += 1
-                continue
-        tasks.append((clip, out_reel))
-
-    if not tasks:
-        logger.info(f"[{SCRIPT_NAME}] Completato (SKIP): ok={ok_cnt}, err=0")
+    if not active_clips:
+        logger.info(f"[{SCRIPT_NAME}] Nessuna clip REEL da convertire (tutte esistenti o saltate).")
         return
 
-    try:
-        model_path = prepare_model_path(args.model, dirs["model"], base_dir, logger)
-    except Exception as e:
-        print(f"{RED}[X] [{SCRIPT_NAME}] Impossibile preparare il modello '{args.model}' in 'EXTRA/MODEL/': {e}{RESET}", file=sys.stderr)
-        logger.exception(f"[{SCRIPT_NAME}] Errore modello '{args.model}': {e}")
-        sys.exit(1)
+    workers = 1 if gpu_info["primary_device"].startswith("cuda") else min(len(active_clips), max(1, res["max_workers"] // 2))
+    bar_lock = threading.Lock()
 
-    worker_devices = gpu_info["yolo_devices"]
-    models_by_dev: dict[str, tuple[YOLO, str]] = {}
-    ball_cls_id = COCO_SPORTS_BALL_CLASS
-    ball_cls_name = "sports ball"
+    def _process_clip(item: tuple[Path, Path, Path]) -> tuple[str, str]:
+        clip_p, out_p, tmp_p = item
+        try:
+            meta = probe_video_streams(clip_p)
+            centers, _ = detect_centers_in_clip(
+                clip_path=clip_p,
+                model=model,
+                device_str=gpu_info["primary_device"],
+                conf_thresh=float(args.conf),
+                imgsz=imgsz_val,
+                gap_frames=int(args.gap_frames),
+                fallback_w=meta["width"],
+                logger=logger,
+            )
+            smoothed = smooth_centers(centers, float(args.alpha))
+            ok_r, err_r = render_reel_clip(
+                clip_path=clip_p,
+                tmp_out_file=tmp_p,
+                centers=smoothed,
+                frame_w=meta["width"] or 1920,
+                frame_h=meta["height"] or 1080,
+                fps=meta["fps"],
+                has_audio=meta["has_audio"],
+                encoder=gpu_info["ff_encoder"],
+                preset=res["preset"],
+                threads=res["threads_per_worker"],
+                logger=logger,
+            )
+            if not ok_r:
+                cleanup_temp_paths([tmp_p], logger)
+                return clip_p.name, err_r
 
-    try:
-        for dev in worker_devices:
-            m_inst, actual_dev = load_yolo_for_device(model_path, dev, logger)
-            models_by_dev[dev] = (m_inst, actual_dev)
-        first_model = next(iter(models_by_dev.values()))[0]
-        log_model_info(first_model, model_path, logger)
-        ball_cls_id, ball_cls_name = detect_ball_cls(first_model, logger)
-    except Exception as e:
-        print(f"{RED}[X] [{SCRIPT_NAME}] Impossibile caricare il modello '{model_path.name}': {e}{RESET}", file=sys.stderr)
-        logger.exception(f"[{SCRIPT_NAME}] Errore caricamento modello '{model_path.name}': {e}")
-        sys.exit(1)
+            os.replace(tmp_p, out_p)
+            return clip_p.name, ""
+        except Exception as exc:
+            cleanup_temp_paths([tmp_p], logger)
+            return clip_p.name, str(exc)
 
-    tot_frames = tot_matches = tot_boxes = 0
-    tot_conf_sum = 0.0
-    global_max_conf = 0.0
-
-    num_workers = min(len(tasks), len(worker_devices)) if len(worker_devices) > 1 else 1
-    threads_per_worker = max(1, res["threads"] // max(1, num_workers))
-
-    def _run_task(task_idx: int, clip_in: Path, clip_out: Path) -> dict:
-        dev_key = worker_devices[task_idx % len(worker_devices)]
-        m_inst, actual_dev = models_by_dev[dev_key]
-        return convert_single_clip(
-            input_path=clip_in,
-            output_path=clip_out,
-            tmp_dir=dirs["tmp"],
-            model=m_inst,
-            model_path=model_path,
-            ball_cls_id=ball_cls_id,
-            ball_cls_name=ball_cls_name,
-            conf=args.conf,
-            imgsz=imgsz,
-            alpha=args.alpha,
-            gap_frames=args.gap_frames,
-            res=res,
-            assigned_device=actual_dev,
-            ff_encoder=gpu_info["ff_encoder"],
-            logger=logger,
-            threads_override=threads_per_worker,
-        )
-
+    errors: list[tuple[str, str]] = []
     with tqdm(
-        total=len(clips),
-        initial=ok_cnt,
-        desc="05 | Conversione REEL",
-        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt}{postfix}",
+        total=len(active_clips),
+        desc="05 | Converti REEL",
+        unit="clip",
         colour="magenta",
-        ncols=82,
+        ncols=MAX_LINE_WIDTH,
+        bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} - {postfix}",
     ) as bar:
-        if num_workers > 1:
-            logger.info(f"[{SCRIPT_NAME}][MULTI-GPU] Avvio elaborazione parallela su {num_workers} dispositivi: {worker_devices}")
-            with ThreadPoolExecutor(max_workers=num_workers) as pool:
-                futures = {
-                    pool.submit(_run_task, i, c_in, c_out): c_in
-                    for i, (c_in, c_out) in enumerate(tasks)
-                }
-                for fut in as_completed(futures):
-                    clip = futures[fut]
-                    bar.postfix = f" - {short_clip_name(clip, tipo_slug)}"
-                    try:
-                        st = fut.result()
-                        tot_frames += st["frames"]
-                        tot_matches += st["matches"]
-                        tot_boxes += st["boxes"]
-                        tot_conf_sum += st["conf_sum"]
-                        if st["conf_max"] > global_max_conf:
-                            global_max_conf = st["conf_max"]
-                        ok_cnt += 1
-                    except Exception as e:
-                        err_cnt += 1
-                        logger.exception(f"[{SCRIPT_NAME}] Errore su '{clip.name}': {e}")
-                        print(f"\n{RED}[X] [{SCRIPT_NAME}] Errore su '{clip.name}': {e} (log: {log_file.name}){RESET}", file=sys.stderr)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_process_clip, item) for item in active_clips]
+            for fut in as_completed(futs):
+                c_name, err_msg = fut.result()
+                if err_msg:
+                    errors.append((c_name, err_msg))
+                    logger.error(f"[{SCRIPT_NAME}] Errore su '{c_name}': {err_msg}")
+                with bar_lock:
+                    bar.set_postfix_str(c_name)
                     bar.update(1)
-        else:
-            for i, (clip, out_reel) in enumerate(tasks):
-                bar.postfix = f" - {short_clip_name(clip, tipo_slug)}"
-                bar.refresh()
-                try:
-                    st = _run_task(i, clip, out_reel)
-                    tot_frames += st["frames"]
-                    tot_matches += st["matches"]
-                    tot_boxes += st["boxes"]
-                    tot_conf_sum += st["conf_sum"]
-                    if st["conf_max"] > global_max_conf:
-                        global_max_conf = st["conf_max"]
-                    ok_cnt += 1
-                except Exception as e:
-                    err_cnt += 1
-                    logger.exception(f"[{SCRIPT_NAME}] Errore su '{clip.name}': {e}")
-                    print(f"\n{RED}[X] [{SCRIPT_NAME}] Errore su '{clip.name}': {e} (log: {log_file.name}){RESET}", file=sys.stderr)
-                bar.update(1)
 
-    overall_ratio = (tot_matches / tot_frames * 100.0) if tot_frames > 0 else 0.0
-    overall_avg_conf = (tot_conf_sum / tot_matches) if tot_matches > 0 else 0.0
-
-    logger.info(
-        f"[{SCRIPT_NAME}][YOLO-SUMMARY] model='{model_path.name}' | devices={worker_devices} | "
-        f"ff_encoder='{gpu_info['ff_encoder']}' | clips_ok={ok_cnt}/{len(clips)} | "
-        f"clips_err={err_cnt} | total_frames={tot_frames} | total_matches={tot_matches} | "
-        f"({overall_ratio:.1f}%) | total_boxes={tot_boxes} | avg_conf={overall_avg_conf:.3f} | max_conf={global_max_conf:.3f}"
-    )
-    logger.info(f"[{SCRIPT_NAME}] Completato: ok={ok_cnt}, err={err_cnt}")
-
-    if ok_cnt == 0:
+    if errors:
+        print(f"\n{RED}[X] [{SCRIPT_NAME}] Errori su {len(errors)} clip (log: {log_file.name}).{RESET}", file=sys.stderr)
         sys.exit(1)
+
+    logger.info(f"[{SCRIPT_NAME}] Completato con successo ({len(active_clips)} clip REEL convertite).")
 
 
 if __name__ == "__main__":

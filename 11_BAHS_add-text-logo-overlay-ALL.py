@@ -24,6 +24,8 @@ from bahs_core import (
     compute_system_resources,
     enable_ansi_console,
     ensure_project_dirs,
+    extract_stage_effect,
+    find_stage_candidates,
     normalize_format,
     sanitize_slug,
     setup_step_logger,
@@ -52,11 +54,10 @@ def is_non_highlights_mode(tipo_raw: str) -> bool:
     return tipo_raw.strip().upper() != "HIGHLIGHTS"
 
 
-def parse_video_flags(video_path: Path) -> tuple[bool, bool]:
-    name = video_path.name.lower()
-    fade = "nofade" not in name
-    has_music = "_music" in name
-    return fade, has_music
+def parse_video_flags(video_path: Path) -> tuple[bool, bool, str]:
+    fade, effect_slug = extract_stage_effect(video_path, default_fade=True)
+    has_music = "_music" in video_path.name.lower()
+    return fade, has_music, effect_slug
 
 
 def escape_drawtext(text: str) -> str:
@@ -249,25 +250,18 @@ def select_input_video(
     fmt_slug: str,
     auto: bool,
 ) -> Path | None:
-    candidates = [
-        tmp_dir / build_stage_name(tipo_slug, fmt_slug, fade=True, music=True),
-        final_dir / build_stage_name(tipo_slug, fmt_slug, fade=True, music=True),
-        tmp_dir / build_stage_name(tipo_slug, fmt_slug, fade=False, music=True),
-        final_dir / build_stage_name(tipo_slug, fmt_slug, fade=False, music=True),
-        tmp_dir / build_stage_name(tipo_slug, fmt_slug, fade=True, music=False),
-        final_dir / build_stage_name(tipo_slug, fmt_slug, fade=True, music=False),
-        tmp_dir / build_stage_name(tipo_slug, fmt_slug, fade=False, music=False),
-        final_dir / build_stage_name(tipo_slug, fmt_slug, fade=False, music=False),
-    ]
+    existing = find_stage_candidates(
+        [tmp_dir, final_dir],
+        tipo_slug,
+        fmt_slug,
+        music=None,
+        text=False,
+        logo=False,
+    )
     if is_non_highlights_mode(tipo_raw):
-        candidates.append(out_dir / f"{tipo_slug}_1080P_merged_orig.mp4")
-
-    existing: list[Path] = []
-    seen: set[Path] = set()
-    for p in candidates:
-        if p.is_file() and p.resolve() not in seen:
-            existing.append(p)
-            seen.add(p.resolve())
+        merged_orig = out_dir / f"{tipo_slug}_1080P_merged_orig.mp4"
+        if merged_orig.is_file() and merged_orig.resolve() not in {p.resolve() for p in existing}:
+            existing.append(merged_orig)
 
     if not existing:
         return None
@@ -469,12 +463,23 @@ def main() -> None:
         logger.error(f"[{SCRIPT_NAME}] Nessun video {fmt_slug} di input trovato.")
         sys.exit(1)
 
-    fade_flag, has_music_flag = parse_video_flags(in_video)
-    stage_name = build_stage_name(tipo_slug, fmt_slug, fade=fade_flag, music=has_music_flag, text=True, logo=True)
+    fade_flag, has_music_flag, effect_slug = parse_video_flags(in_video)
+    stage_name = build_stage_name(
+        tipo_slug,
+        fmt_slug,
+        fade=fade_flag,
+        music=has_music_flag,
+        text=True,
+        logo=True,
+        effect_slug=effect_slug,
+    )
     out_file = dirs["final"] / stage_name
     tmp_out_file = dirs["tmp"] / f"{Path(stage_name).stem}_{pid}.part.mp4"
 
-    logger.info(f"[{SCRIPT_NAME}] Video input='{in_video}' | fade={fade_flag} | music={has_music_flag} | out_file='{out_file}'")
+    logger.info(
+        f"[{SCRIPT_NAME}] Video input='{in_video}' | fade={fade_flag} | effect='{effect_slug}' | "
+        f"music={has_music_flag} | out_file='{out_file}'"
+    )
 
     azione = gestione_file_esistente(out_file, args.auto, logger)
     if azione == "abort":

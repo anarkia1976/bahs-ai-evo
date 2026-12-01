@@ -13,6 +13,7 @@ from bahs_core import (
     RED,
     YELLOW,
     RESET,
+    build_effect_slug,
     build_stage_name,
     check_ffmpeg_tools,
     cleanup_temp_paths,
@@ -25,8 +26,42 @@ from bahs_core import (
 )
 
 SCRIPT_NAME = "06_BAHS_merge-clips-ALL"
-FADE_DURATION = 1.0
+FADE_DURATION = 0.5
+FLASH_DURATION = 0.12
+FLASH_XFADE_DURATION = 0.18
 MAX_LINE_WIDTH = 80
+
+SUPPORTED_TRANSITIONS = (
+    "fade",
+    "fadeblack",
+    "fadewhite",
+    "slideleft",
+    "slideright",
+    "slideup",
+    "slidedown",
+    "wipeleft",
+    "wiperight",
+    "wipeup",
+    "wipedown",
+    "smoothleft",
+    "smoothright",
+    "circlecrop",
+    "rectcrop",
+    "zoomin",
+    "diagtl",
+    "diagtr",
+    "radial",
+    "cycle_mix",
+    "basket_flash",
+)
+
+CYCLE_MIX_LIST = (
+    "slideleft",
+    "wipeleft",
+    "smoothleft",
+    "zoomin",
+    "slideright",
+)
 
 
 def format_clip_label(clip_path: Path) -> str:
@@ -100,6 +135,7 @@ def normalize_clip(
     duration: float,
     has_audio: bool,
     use_fade: bool,
+    use_flash: bool,
     res: dict,
     logger: logging.Logger,
 ) -> tuple[bool, float, str]:
@@ -108,6 +144,11 @@ def normalize_clip(
 
     vf = "fps=30,format=yuv420p"
     af = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
+
+    if use_fade and use_flash and not is_last and safe_dur > 0.25:
+        flash_d = min(FLASH_DURATION, safe_dur * 0.35)
+        st_flash = max(0.0, safe_dur - flash_d)
+        vf += f",fade=t=out:st={st_flash:.3f}:d={flash_d:.3f}:color=white"
 
     if use_fade and is_first and fade_d > 0.05:
         vf += f",fade=t=in:st=0:d={fade_d:.3f}"
@@ -131,7 +172,10 @@ def normalize_clip(
 
     proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
-        logger.info(f"[{SCRIPT_NAME}] Normalizzata clip '{src.name}' -> '{dst.name}' (dur={safe_dur:.2f}s, audio={has_audio})")
+        logger.info(
+            f"[{SCRIPT_NAME}] Normalizzata clip '{src.name}' -> '{dst.name}' "
+            f"(dur={safe_dur:.2f}s, audio={has_audio}, flash={use_flash and not is_last})"
+        )
         return True, safe_dur, ""
 
     err_detail = proc.stderr.strip() or f"returncode={proc.returncode}"
@@ -173,6 +217,8 @@ def main() -> None:
     parser.add_argument("--tipo", default="HIGHLIGHTS")
     parser.add_argument("--sottotitolo", default="CAMPIONATO - TEAM vs TEAM")
     parser.add_argument("--formato", default="1080P")
+    parser.add_argument("--transition", default="fade", choices=SUPPORTED_TRANSITIONS)
+    parser.add_argument("--flash", action="store_true", help="Aggiunge flash bianco rapido a fine clip su qualsiasi transizione")
     parser.add_argument("--no-fade", action="store_true")
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
@@ -183,6 +229,9 @@ def main() -> None:
     res = compute_system_resources(profile="merge")
 
     fmt_slug = normalize_format(args.formato)
+    transition_name = (args.transition or "fade").strip().lower()
+    if transition_name not in SUPPORTED_TRANSITIONS:
+        transition_name = "fade"
 
     if not args.auto:
         print("Formato clip da unire:")
@@ -195,14 +244,17 @@ def main() -> None:
             fmt_slug = "1080P"
 
     use_fade = not args.no_fade
+    use_flash = use_fade and (bool(args.flash) or transition_name == "basket_flash")
     tipo_slug = sanitize_slug(args.tipo)
-    stage_name = build_stage_name(tipo_slug, fmt_slug, fade=use_fade)
+    effect_slug = build_effect_slug(transition=transition_name, flash=use_flash, fade=use_fade)
+    stage_name = build_stage_name(tipo_slug, fmt_slug, fade=use_fade, effect_slug=effect_slug)
     out_file = dirs["final"] / stage_name
     tmp_out_file = dirs["tmp"] / f"{out_file.stem}_{os.getpid()}.part.mp4"
 
     logger.info(
         f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | formato='{fmt_slug}' | "
-        f"fade={use_fade} | auto={args.auto} | out_file='{out_file}' | risorse={res}"
+        f"fade={use_fade} | transition='{transition_name}' | flash={use_flash} | effect='{effect_slug}' | "
+        f"auto={args.auto} | out_file='{out_file}' | risorse={res}"
     )
 
     ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=True)
@@ -248,6 +300,7 @@ def main() -> None:
                 dur,
                 has_audio,
                 use_fade,
+                use_flash,
                 res,
                 logger,
             )
@@ -315,18 +368,31 @@ def main() -> None:
                     cmd.extend(["-i", str(item["path"])])
 
                 fc_parts = []
+                for idx in range(len(norm_items)):
+                    fc_parts.append(f"[{idx}:v]settb=AVTB[vt{idx}]")
+
                 cur_dur = norm_items[0]["duration"]
                 for i in range(len(norm_items) - 1):
                     nxt_dur = norm_items[i + 1]["duration"]
-                    fade_d = min(FADE_DURATION, cur_dur * 0.45, nxt_dur * 0.45)
+                    if transition_name == "cycle_mix":
+                        tr_step = CYCLE_MIX_LIST[i % len(CYCLE_MIX_LIST)]
+                        base_d = FLASH_XFADE_DURATION if use_flash else FADE_DURATION
+                    elif transition_name == "basket_flash":
+                        tr_step = "fade"
+                        base_d = FLASH_XFADE_DURATION
+                    else:
+                        tr_step = transition_name
+                        base_d = FLASH_XFADE_DURATION if use_flash else FADE_DURATION
+
+                    fade_d = min(base_d, cur_dur * 0.45, nxt_dur * 0.45)
                     offset = max(0.0, cur_dur - fade_d)
-                    v1 = f"[{i}:v]" if i == 0 else f"[v{i}]"
-                    v2 = f"[{i + 1}:v]"
+                    v1 = "[vt0]" if i == 0 else f"[v{i}]"
+                    v2 = f"[vt{i + 1}]"
                     vo = f"[v{i + 1}]" if i < len(norm_items) - 2 else "[vout]"
                     a1 = f"[{i}:a]" if i == 0 else f"[a{i}]"
                     a2 = f"[{i + 1}:a]"
                     ao = f"[a{i + 1}]" if i < len(norm_items) - 2 else "[aout]"
-                    fc_parts.append(f"{v1}{v2}xfade=transition=fade:duration={fade_d:.3f}:offset={offset:.3f}{vo}")
+                    fc_parts.append(f"{v1}{v2}xfade=transition={tr_step}:duration={fade_d:.3f}:offset={offset:.3f}{vo}")
                     fc_parts.append(f"{a1}{a2}acrossfade=d={fade_d:.3f}{ao}")
                     cur_dur = offset + nxt_dur
 
@@ -337,7 +403,7 @@ def main() -> None:
                     *build_encode_args(res["preset"], res["threads"], faststart=True),
                     str(tmp_out_file),
                 ])
-                logger.info(f"[{SCRIPT_NAME}] Esecuzione FFmpeg xfade ({len(norm_items)} clip).")
+                logger.info(f"[{SCRIPT_NAME}] Esecuzione FFmpeg xfade ({effect_slug}, {len(norm_items)} clip).")
 
                 proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 if proc.returncode != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
