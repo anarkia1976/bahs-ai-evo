@@ -54,6 +54,13 @@ VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 FONT_EXTS = {".ttf", ".otf", ".ttc", ".woff", ".woff2"}
 MUSIC_EXTS = {".mp3", ".wav", ".aac", ".m4a", ".ogg", ".flac"}
 
+TEMP_VIDEO_PATTERNS = (
+    "*.part.mp4",
+    "*_raw.mp4",
+    "concat_*.txt",
+    "font_*.ttf",
+)
+
 TRANSITION_CHOICES = [
     "fade",
     "fadeblack",
@@ -406,6 +413,11 @@ class BahsGuiApp(BaseWindow):
             self._append_log(f"[GUI][WARN] Impossibile caricare impostazioni: {exc}\n")
 
     def _on_close_save_settings(self) -> None:
+        if self.current_proc is not None and self.current_proc.poll() is None:
+            base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
+            self._terminate_process_tree(self.current_proc)
+            self._kill_project_ffmpeg_processes(base_dir)
+            self._cleanup_video_temp_files(base_dir)
         self._stop_music_playback()
         self._save_settings()
         self.destroy()
@@ -1719,7 +1731,7 @@ class BahsGuiApp(BaseWindow):
 
         self.btn_stop = self._btn(
             action_bar,
-            "Interrompi",
+            "Interrompi Pipeline",
             self._stop_process,
             bootstyle="danger",
             icon_name="stop",
@@ -2308,6 +2320,114 @@ class BahsGuiApp(BaseWindow):
         ])
         return plan
 
+    def _terminate_process_tree(self, proc: subprocess.Popen | None) -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        pid = proc.pid
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    check=False,
+                )
+            else:
+                import signal
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _kill_project_ffmpeg_processes(self, base_dir: Path) -> int:
+        """Termina eventuali processi ffmpeg/ffprobe residui legati al progetto."""
+        killed = 0
+        proj_markers = {str(base_dir).lower(), str((base_dir / "TMP").resolve()).lower()}
+        try:
+            if os.name == "nt":
+                ps_cmd = (
+                    "Get-CimInstance Win32_Process | "
+                    "Where-Object { $_.Name -in @('ffmpeg.exe','ffprobe.exe') } | "
+                    "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+                )
+                res = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", ps_cmd],
+                    capture_output=True,
+                    text=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    check=False,
+                )
+                raw = (res.stdout or "").strip()
+                if raw:
+                    data = json.loads(raw)
+                    items = data if isinstance(data, list) else [data]
+                    for item in items:
+                        cmd_line = str(item.get("CommandLine") or "").lower()
+                        proc_pid = item.get("ProcessId")
+                        if proc_pid and any(m in cmd_line for m in proj_markers):
+                            subprocess.run(
+                                ["taskkill", "/F", "/PID", str(proc_pid)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=subprocess.CREATE_NO_WINDOW,
+                                check=False,
+                            )
+                            killed += 1
+            else:
+                res = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True, check=False)
+                for line in (res.stdout or "").splitlines():
+                    low = line.lower()
+                    if ("ffmpeg" in low or "ffprobe" in low) and any(m in low for m in proj_markers):
+                        parts = line.strip().split(None, 1)
+                        if parts and parts[0].isdigit():
+                            os.kill(int(parts[0]), 9)
+                            killed += 1
+        except Exception as exc:
+            self._append_log(f"[STOP][WARN] Controllo processi ffmpeg/ffprobe: {exc}\n")
+        return killed
+
+    def _cleanup_video_temp_files(self, base_dir: Path) -> int:
+        """Rimuove file e cartelle temporanee video in TMP/."""
+        tmp_dir = (base_dir / "TMP").resolve()
+        if not tmp_dir.is_dir():
+            return 0
+
+        removed = 0
+        protected = {"_bahs_ball_icon.ico"}
+
+        for pattern in TEMP_VIDEO_PATTERNS:
+            for f_path in tmp_dir.glob(pattern):
+                if f_path.name in protected:
+                    continue
+                try:
+                    if f_path.is_file() or f_path.is_symlink():
+                        f_path.unlink(missing_ok=True)
+                        removed += 1
+                except Exception as exc:
+                    self._append_log(f"[CLEAN-TMP][WARN] Impossibile rimuovere {f_path.name}: {exc}\n")
+
+        for sub_dir in tmp_dir.iterdir():
+            if sub_dir.name in protected:
+                continue
+            if sub_dir.is_dir() and sub_dir.name.startswith("merge_"):
+                try:
+                    shutil.rmtree(sub_dir, ignore_errors=False)
+                    removed += 1
+                except Exception as exc:
+                    self._append_log(f"[CLEAN-TMP][WARN] Impossibile rimuovere cartella {sub_dir.name}: {exc}\n")
+
+        return removed
+
+    def _finalize_stop_cleanup(self, base_dir: Path, extra_killed: int) -> None:
+        removed = self._cleanup_video_temp_files(base_dir)
+        msg = f"[STOP] Interruzione completata: ripuliti {removed} elementi temporanei in TMP/"
+        if extra_killed > 0:
+            msg += f" e chiusi {extra_killed} processi ffmpeg/ffprobe aggiuntivi"
+        self._append_log(msg + ".\n")
+
     def _run_commands_worker(self, base_dir: Path, commands: list[tuple[str, list[str]]]) -> None:
         self.stop_requested = False
         total_steps = len(commands)
@@ -2335,15 +2455,16 @@ class BahsGuiApp(BaseWindow):
                 is_interactive_03 = script_name == "03_BAHS_identify-timestamps-ALL.py"
                 if is_interactive_03 and os.name == "nt":
                     self._append_log("[GUI] Apertura console interattiva per identificazione timestamp...\n")
-                    self.current_proc = subprocess.Popen(
+                    proc = subprocess.Popen(
                         cmd,
                         cwd=str(base_dir),
                         creationflags=subprocess.CREATE_NEW_CONSOLE,
                     )
-                    rc = self.current_proc.wait()
+                    self.current_proc = proc
+                    rc = proc.wait()
                     self.current_proc = None
                 else:
-                    self.current_proc = subprocess.Popen(
+                    proc = subprocess.Popen(
                         cmd,
                         cwd=str(base_dir),
                         stdout=subprocess.PIPE,
@@ -2351,12 +2472,14 @@ class BahsGuiApp(BaseWindow):
                         text=True,
                         encoding="utf-8",
                         errors="replace",
+                        start_new_session=(os.name != "nt"),
                     )
-                    assert self.current_proc.stdout is not None
-                    for line in self.current_proc.stdout:
+                    self.current_proc = proc
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
                         self._append_log(line)
 
-                    rc = self.current_proc.wait()
+                    rc = proc.wait()
                     self.current_proc = None
 
                 if self.stop_requested:
@@ -2376,6 +2499,9 @@ class BahsGuiApp(BaseWindow):
             final_step = self.status_current_step
         finally:
             self.current_proc = None
+            if self.stop_requested:
+                self._kill_project_ffmpeg_processes(base_dir)
+                self._cleanup_video_temp_files(base_dir)
             self._set_status_from_worker(final_state, current_step=final_step, total_steps=total_steps)
             self.after(0, self._on_worker_finished)
 
@@ -2441,12 +2567,14 @@ class BahsGuiApp(BaseWindow):
 
     def _stop_process(self) -> None:
         self.stop_requested = True
+        self.btn_stop.configure(state=DISABLED)
+        base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
         proc = self.current_proc
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+        self.current_proc = None
+
+        self._terminate_process_tree(proc)
+        extra_killed = self._kill_project_ffmpeg_processes(base_dir)
+        self.after(250, lambda k=extra_killed, bd=base_dir: self._finalize_stop_cleanup(bd, k))
 
 
 def main() -> None:
