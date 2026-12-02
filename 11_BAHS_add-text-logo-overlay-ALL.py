@@ -59,6 +59,80 @@ REEL_LOGO_MARGIN_Y = 48
 TEXT_DISPLAY_DURATION_SEC = 15.0
 DEFAULT_LINE_COLOR = "#00FF66"
 
+TEXT_EFFECT_CHOICES = (
+    "fade",
+    "fade_slide_left",
+    "slide_left",
+    "slide_right",
+    "slide_up",
+    "slide_down",
+    "fade_slide_up",
+    "static",
+)
+DEFAULT_TITLE_EFFECT = "fade"
+DEFAULT_SUBTITLE_EFFECT = "fade_slide_left"
+
+
+def normalize_text_effect(raw_effect: str | None, fallback: str) -> str:
+    val = (raw_effect or "").strip().lower()
+    if val in TEXT_EFFECT_CHOICES:
+        return val
+    return fallback
+
+
+def build_motion_expressions(
+    effect: str,
+    target_x: int | str,
+    target_y: int | str,
+    start_x: int,
+    start_y: int,
+    trans_time: float,
+    hold_end: float,
+    duration_sec: float,
+) -> tuple[str, str, str]:
+    """Restituisce (x_expr, y_expr, alpha_expr) escapati per filter_complex FFmpeg."""
+    eff = normalize_text_effect(effect, "fade")
+
+    ease_in = f"sin((t/{trans_time})*1.570796)"
+    ease_out = f"sin(((t-{hold_end})/{trans_time})*1.570796)"
+
+    alpha_fade = (
+        f"if(lt(t\\,{trans_time})\\,t/{trans_time}\\,"
+        f"if(lt(t\\,{hold_end})\\,1\\,"
+        f"max(0\\,({duration_sec}-t)/{trans_time})))"
+    )
+    alpha_solid = f"if(between(t\\,0\\,{duration_sec})\\,1\\,0)"
+
+    if eff == "static":
+        return str(target_x), str(target_y), alpha_solid
+
+    if eff == "fade":
+        return str(target_x), str(target_y), alpha_fade
+
+    if eff in ("slide_left", "slide_right", "fade_slide_left"):
+        x_expr = (
+            f"if(lt(t\\,{trans_time})\\,"
+            f"{start_x}+({target_x}-({start_x}))*{ease_in}\\,"
+            f"if(lt(t\\,{hold_end})\\,"
+            f"{target_x}\\,"
+            f"{target_x}+({start_x}-{target_x})*{ease_out}))"
+        )
+        a_expr = alpha_fade if eff == "fade_slide_left" else alpha_solid
+        return x_expr, str(target_y), a_expr
+
+    if eff in ("slide_up", "slide_down", "fade_slide_up"):
+        y_expr = (
+            f"if(lt(t\\,{trans_time})\\,"
+            f"{start_y}+({target_y}-({start_y}))*{ease_in}\\,"
+            f"if(lt(t\\,{hold_end})\\,"
+            f"{target_y}\\,"
+            f"{target_y}+({start_y}-{target_y})*{ease_out}))"
+        )
+        a_expr = alpha_fade if eff == "fade_slide_up" else alpha_solid
+        return str(target_x), y_expr, a_expr
+
+    return str(target_x), str(target_y), alpha_fade
+
 
 def normalize_ffmpeg_color(raw_color: str, fallback: str = DEFAULT_LINE_COLOR) -> str:
     val = (raw_color or "").strip()
@@ -407,6 +481,24 @@ def _font_clause_for(font_file: Path | None) -> str:
     return ""
 
 
+def _slide_start_x(effect: str, base_x: int, frame_w: int, text_w: int, default_left_x: int) -> int:
+    eff = normalize_text_effect(effect, "fade")
+    if eff == "slide_right":
+        return frame_w + max(80, text_w + 60)
+    if eff in ("slide_left", "fade_slide_left"):
+        return min(default_left_x, -(max(200, text_w + 80)))
+    return base_x
+
+
+def _slide_start_y(effect: str, base_y: int, frame_h: int, font_size: int) -> int:
+    eff = normalize_text_effect(effect, "fade")
+    if eff in ("slide_up", "fade_slide_up"):
+        return frame_h + max(80, font_size * 2)
+    if eff == "slide_down":
+        return -(max(120, font_size * 2))
+    return base_y
+
+
 def build_combined_cmd(
     fmt_slug: str,
     in_video: Path,
@@ -417,6 +509,8 @@ def build_combined_cmd(
     top_text: str,
     dynamic_text: str,
     line_color_hex: str,
+    title_effect: str,
+    subtitle_effect: str,
     duration_sec: float,
     vid_info: dict,
     res: dict,
@@ -425,6 +519,8 @@ def build_combined_cmd(
     title_font_clause = _font_clause_for(tmp_title_font)
     subtitle_font_clause = _font_clause_for(tmp_subtitle_font)
     ffmpeg_line_color = normalize_ffmpeg_color(line_color_hex)
+    eff_title = normalize_text_effect(title_effect, DEFAULT_TITLE_EFFECT)
+    eff_sub = normalize_text_effect(subtitle_effect, DEFAULT_SUBTITLE_EFFECT)
 
     safe_top_text = escape_drawtext(top_text)
     safe_dynamic_text = escape_drawtext(dynamic_text)
@@ -455,7 +551,7 @@ def build_combined_cmd(
             max_width=max_line_w,
             extra_padding=28,
         )
-        start_x = -1120
+        default_left_x = -1120
         border_color = "black@0.85"
         pad_extra = ":color=black,setsar=1"
         extra_mux_args = ["-movflags", "+faststart"]
@@ -485,7 +581,7 @@ def build_combined_cmd(
             max_width=max_line_w,
             extra_padding=36,
         )
-        start_x = -1600
+        default_left_x = -1600
         border_color = "black"
         pad_extra = ""
         extra_mux_args = []
@@ -493,27 +589,39 @@ def build_combined_cmd(
     target_x = base_x
     skip_scale = is_video_already_normalized(vid_info, tw, th)
 
+    top_start_x = _slide_start_x(eff_title, base_x, tw, top_w_px, default_left_x)
+    top_start_y = _slide_start_y(eff_title, base_y, th, top_fontsize)
+    top_x_expr, top_y_expr, top_alpha_expr = build_motion_expressions(
+        effect=eff_title,
+        target_x=target_x,
+        target_y=base_y,
+        start_x=top_start_x,
+        start_y=top_start_y,
+        trans_time=trans_time,
+        hold_end=hold_end,
+        duration_sec=duration_sec,
+    )
+
+    sub_start_x = _slide_start_x(eff_sub, base_x, tw, sub_w_px, default_left_x)
+    sub_start_y = _slide_start_y(eff_sub, dynamic_y, th, sub_fontsize)
+    sub_x_expr, sub_y_expr, sub_alpha_expr = build_motion_expressions(
+        effect=eff_sub,
+        target_x=target_x,
+        target_y=dynamic_y,
+        start_x=sub_start_x,
+        start_y=sub_start_y,
+        trans_time=trans_time,
+        hold_end=hold_end,
+        duration_sec=duration_sec,
+    )
+
     logger.info(
         f"[{SCRIPT_NAME}] Singolo passaggio {fmt_slug} | skip_scale={skip_scale} | "
-        f"title_font='{tmp_title_font.name if tmp_title_font else 'default'}' | "
-        f"sub_font='{tmp_subtitle_font.name if tmp_subtitle_font else 'default'}' | "
+        f"title_font='{tmp_title_font.name if tmp_title_font else 'default'}' ({eff_title}) | "
+        f"sub_font='{tmp_subtitle_font.name if tmp_subtitle_font else 'default'}' ({eff_sub}) | "
         f"top_w={top_w_px}px, sub_w={sub_w_px}px, line_width={line_width}px, line_color={ffmpeg_line_color} | "
         f"line_y={line_y}, base_y={base_y}, dynamic_y={dynamic_y} | "
         f"logo_size={lw}px, margin=({mx},{my}) | audio_codec='{vid_info['audio_codec']}' | end_sec={duration_sec}"
-    )
-
-    x_expr = (
-        f"if(lt(t\\,{trans_time})\\,"
-        f"{start_x}+({target_x}-({start_x}))*sin((t/{trans_time})*1.570796)\\,"
-        f"if(lt(t\\,{hold_end})\\,"
-        f"{target_x}\\,"
-        f"{target_x}+({start_x}-{target_x})*sin(((t-{hold_end})/{trans_time})*1.570796)))"
-    )
-
-    alpha_expr = (
-        f"if(lt(t\\,{trans_time})\\,t/{trans_time}\\,"
-        f"if(lt(t\\,{hold_end})\\,1\\,"
-        f"({duration_sec}-t)/{trans_time}))"
     )
 
     if skip_scale:
@@ -528,13 +636,13 @@ def build_combined_cmd(
         f"{norm_stage}"
         f"[v_norm]drawtext={title_font_clause}text='{safe_top_text}':"
         f"fontcolor=white:fontsize={top_fontsize}:borderw=3:bordercolor={border_color}:"
-        f"x={base_x}:y={base_y}:alpha='{alpha_expr}':"
+        f"x='{top_x_expr}':y='{top_y_expr}':alpha='{top_alpha_expr}':"
         f"enable='between(t,0,{duration_sec})'[txt_top];"
         f"[txt_top]drawbox=x={base_x}:y={line_y}:w={line_width}:h={line_height}:color={ffmpeg_line_color}:t=fill:"
         f"enable='between(t,0,{duration_sec})'[line_sep];"
         f"[line_sep]drawtext={subtitle_font_clause}text='{safe_dynamic_text}':"
         f"fontcolor=white:fontsize={sub_fontsize}:borderw=3:bordercolor={border_color}:"
-        f"x='{x_expr}':y={dynamic_y}:alpha='{alpha_expr}':"
+        f"x='{sub_x_expr}':y='{sub_y_expr}':alpha='{sub_alpha_expr}':"
         f"enable='between(t,0,{duration_sec})'[v_text];"
         f"[1:v]scale={lw}:-2:flags=lanczos,format=rgba,colorchannelmixer=aa=0.75[logo_s];"
         f"[v_text][logo_s]overlay=x=W-w-{mx}:y=H-h-{my}:format=auto:shortest=1[v_final]"
@@ -585,6 +693,8 @@ def main() -> None:
     parser.add_argument("--formato", default="1080P")
     parser.add_argument("--duration", type=float, default=TEXT_DISPLAY_DURATION_SEC)
     parser.add_argument("--line-color", default=DEFAULT_LINE_COLOR)
+    parser.add_argument("--title-effect", default=DEFAULT_TITLE_EFFECT, choices=TEXT_EFFECT_CHOICES)
+    parser.add_argument("--subtitle-effect", default=DEFAULT_SUBTITLE_EFFECT, choices=TEXT_EFFECT_CHOICES)
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
 
@@ -600,7 +710,8 @@ def main() -> None:
     logger.info(
         f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | "
         f"sottotitolo='{args.sottotitolo}' | formato='{fmt_slug}' | duration={args.duration} | "
-        f"line_color='{args.line_color}' | auto={args.auto} | risorse={res}"
+        f"line_color='{args.line_color}' | title_effect='{args.title_effect}' | "
+        f"subtitle_effect='{args.subtitle_effect}' | auto={args.auto} | risorse={res}"
     )
 
     ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=True)
@@ -678,6 +789,8 @@ def main() -> None:
         top_text=top_text,
         dynamic_text=dynamic_text,
         line_color_hex=args.line_color,
+        title_effect=args.title_effect,
+        subtitle_effect=args.subtitle_effect,
         duration_sec=overlay_end_sec,
         vid_info=vid_info,
         res=res,

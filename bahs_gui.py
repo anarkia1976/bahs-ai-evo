@@ -69,6 +69,19 @@ LINE_COLOR_CHOICES: dict[str, str] = {
 }
 DEFAULT_LINE_COLOR_LABEL = "Verde Neon (#00FF66)"
 
+TEXT_EFFECT_LABELS: dict[str, str] = {
+    "Dissolvenza (default titolo)": "fade",
+    "Scorri da sinistra + Dissolvenza (default sottotitolo)": "fade_slide_left",
+    "Scorri da sinistra": "slide_left",
+    "Scorri da destra": "slide_right",
+    "Scorri dal basso": "slide_up",
+    "Scorri dall'alto": "slide_down",
+    "Scorri dal basso + Dissolvenza": "fade_slide_up",
+    "Statico (comparsa secca)": "static",
+}
+DEFAULT_TITLE_EFFECT_LABEL = "Dissolvenza (default titolo)"
+DEFAULT_SUBTITLE_EFFECT_LABEL = "Scorri da sinistra + Dissolvenza (default sottotitolo)"
+
 TEMP_VIDEO_PATTERNS = (
     "*.part.mp4",
     "*_raw.mp4",
@@ -251,6 +264,8 @@ class BahsGuiApp(BaseWindow):
         self.no_fade_var = tk.BooleanVar(value=False)
         self.duration_var = tk.StringVar(value="15.0")
         self.line_color_var = tk.StringVar(value=DEFAULT_LINE_COLOR_LABEL)
+        self.title_effect_var = tk.StringVar(value=DEFAULT_TITLE_EFFECT_LABEL)
+        self.subtitle_effect_var = tk.StringVar(value=DEFAULT_SUBTITLE_EFFECT_LABEL)
 
         self.gui_log_file: Path | None = None
         self.log_queue: queue.Queue[str] = queue.Queue()
@@ -300,6 +315,14 @@ class BahsGuiApp(BaseWindow):
         if raw.startswith("#") and len(raw) == 7:
             return raw
         return LINE_COLOR_CHOICES[DEFAULT_LINE_COLOR_LABEL]
+
+    def _effective_text_effect(self, raw_val: str, default_code: str) -> str:
+        cleaned = raw_val.strip()
+        if cleaned in TEXT_EFFECT_LABELS:
+            return TEXT_EFFECT_LABELS[cleaned]
+        if cleaned in TEXT_EFFECT_LABELS.values():
+            return cleaned
+        return default_code
 
     def _on_line_color_changed(self) -> None:
         hex_col = self._effective_line_color_hex()
@@ -358,6 +381,8 @@ class BahsGuiApp(BaseWindow):
             "no_fade": bool(self.no_fade_var.get()),
             "duration": self.duration_var.get(),
             "line_color": self.line_color_var.get(),
+            "title_effect": self.title_effect_var.get(),
+            "subtitle_effect": self.subtitle_effect_var.get(),
         }
 
     def _save_settings(self) -> None:
@@ -455,6 +480,10 @@ class BahsGuiApp(BaseWindow):
                 self.duration_var.set(str(data["duration"]))
             if "line_color" in data and str(data["line_color"]) in LINE_COLOR_CHOICES:
                 self.line_color_var.set(str(data["line_color"]))
+            if "title_effect" in data and str(data["title_effect"]) in TEXT_EFFECT_LABELS:
+                self.title_effect_var.set(str(data["title_effect"]))
+            if "subtitle_effect" in data and str(data["subtitle_effect"]) in TEXT_EFFECT_LABELS:
+                self.subtitle_effect_var.set(str(data["subtitle_effect"]))
         except Exception as exc:
             self._append_log(f"[GUI][WARN] Impossibile caricare impostazioni: {exc}\n")
 
@@ -2164,14 +2193,34 @@ class BahsGuiApp(BaseWindow):
             "11",
             "#06b6d4",
             "Testo + Logo",
-            "Durata iniziale di permanenza del banner testuale sul video",
+            "Durata banner e animazioni separate di entrata/uscita per Titolo e Sottotitolo",
         )
-        overlay_ctrls = ttk.Frame(overlay_box)
-        overlay_ctrls.pack(fill=X, padx=(38, 0))
-        ttk.Label(overlay_ctrls, text="Durata testo (s):").pack(side=LEFT)
-        ttk.Entry(overlay_ctrls, textvariable=self.duration_var, width=7).pack(side=LEFT, padx=(6, 0))
+        overlay_ctrls_top = ttk.Frame(overlay_box)
+        overlay_ctrls_top.pack(fill=X, padx=(38, 0))
+        ttk.Label(overlay_ctrls_top, text="Durata (s):").pack(side=LEFT)
+        ttk.Entry(overlay_ctrls_top, textvariable=self.duration_var, width=6).pack(side=LEFT, padx=(4, 10))
+        ttk.Label(overlay_ctrls_top, text="Titolo:").pack(side=LEFT)
+        ttk.Combobox(
+            overlay_ctrls_top,
+            textvariable=self.title_effect_var,
+            values=list(TEXT_EFFECT_LABELS.keys()),
+            state="readonly",
+            width=26,
+        ).pack(side=LEFT, padx=(4, 0), fill=X, expand=True)
+
+        overlay_ctrls_sub = ttk.Frame(overlay_box)
+        overlay_ctrls_sub.pack(fill=X, padx=(38, 0), pady=(5, 0))
+        ttk.Label(overlay_ctrls_sub, text="Sottotitolo:").pack(side=LEFT)
+        ttk.Combobox(
+            overlay_ctrls_sub,
+            textvariable=self.subtitle_effect_var,
+            values=list(TEXT_EFFECT_LABELS.keys()),
+            state="readonly",
+            width=36,
+        ).pack(side=LEFT, padx=(4, 0), fill=X, expand=True)
+
         self._add_param_guide(overlay_box, [
-            ("Durata testo (s)", "Secondi di visibilità titolo/sottotitolo dall'inizio", "> 0.0 (es. 3.0 - 60.0, def. 15.0)"),
+            ("Default", "Titolo in dissolvenza + Sottotitolo scorrevole da sinistra con dissolvenza", "def. 15.0s"),
         ])
 
     def _build_assets_tab(self, parent: ttk.Frame) -> None:
@@ -2420,9 +2469,13 @@ class BahsGuiApp(BaseWindow):
             if self.no_fade_var.get():
                 cmd.append("--no-fade")
         elif script_name == "11_BAHS_add-text-logo-overlay-ALL.py":
+            title_eff = self._effective_text_effect(self.title_effect_var.get(), "fade")
+            sub_eff = self._effective_text_effect(self.subtitle_effect_var.get(), "fade_slide_left")
             cmd.extend([
                 "--duration", self.duration_var.get().strip() or "15.0",
                 "--line-color", self._effective_line_color_hex(),
+                "--title-effect", title_eff,
+                "--subtitle-effect", sub_eff,
             ])
 
         if auto:
@@ -2478,7 +2531,6 @@ class BahsGuiApp(BaseWindow):
                 pass
 
     def _kill_project_ffmpeg_processes(self, base_dir: Path) -> int:
-        """Termina eventuali processi ffmpeg/ffprobe residui legati al progetto."""
         killed = 0
         proj_markers = {str(base_dir).lower(), str((base_dir / "TMP").resolve()).lower()}
         try:
@@ -2525,7 +2577,6 @@ class BahsGuiApp(BaseWindow):
         return killed
 
     def _cleanup_video_temp_files(self, base_dir: Path) -> int:
-        """Rimuove file e cartelle temporanee video in TMP/."""
         tmp_dir = (base_dir / "TMP").resolve()
         if not tmp_dir.is_dir():
             return 0
