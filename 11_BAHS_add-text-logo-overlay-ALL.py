@@ -155,25 +155,65 @@ def parse_progress_ms(line: str) -> int | None:
     return None
 
 
-def attendi_font_in_cartella_extra(extra_dir: Path, logger: logging.Logger, required: bool = True) -> Path | None:
-    while True:
-        preferred_font = extra_dir / "font.ttf"
-        if preferred_font.is_file() and preferred_font.stat().st_size > 0:
-            return preferred_font
+def find_font_by_stem(extra_dir: Path, stem_target: str) -> Path | None:
+    if not extra_dir.is_dir():
+        return None
+    stem_low = stem_target.strip().lower()
+    matches = sorted([
+        p for p in extra_dir.iterdir()
+        if p.is_file()
+        and p.stem.lower() == stem_low
+        and p.suffix.lower() in FONT_EXTS
+        and p.stat().st_size > 0
+    ])
+    return matches[0] if matches else None
 
-        ttf_files = sorted([
-            f for f in extra_dir.iterdir()
-            if f.is_file() and f.suffix.lower() in FONT_EXTS and f.stat().st_size > 0
-        ])
-        if ttf_files:
-            return ttf_files[0]
+
+def find_generic_font(extra_dir: Path) -> Path | None:
+    if not extra_dir.is_dir():
+        return None
+    preferred_font = extra_dir / "font.ttf"
+    if preferred_font.is_file() and preferred_font.stat().st_size > 0:
+        return preferred_font
+    font_files = sorted([
+        f for f in extra_dir.iterdir()
+        if f.is_file() and f.suffix.lower() in FONT_EXTS and f.stat().st_size > 0
+    ])
+    return font_files[0] if font_files else None
+
+
+def resolve_font_for_role(extra_dir: Path, role_stem: str) -> Path | None:
+    dedicated = find_font_by_stem(extra_dir, role_stem)
+    if dedicated is not None:
+        return dedicated
+    return find_generic_font(extra_dir)
+
+
+def attendi_font_in_cartella_extra(
+    extra_dir: Path,
+    logger: logging.Logger,
+    required: bool = True,
+) -> tuple[Path | None, Path | None]:
+    while True:
+        title_font = resolve_font_for_role(extra_dir, "font_title")
+        sub_font = resolve_font_for_role(extra_dir, "font_sub_title")
+
+        if title_font is not None or sub_font is not None:
+            return title_font or sub_font, sub_font or title_font
 
         if not required:
-            return None
+            return None, None
 
-        logger.warning(f"[{SCRIPT_NAME}] Nessun file 'font.ttf' (o altro .ttf) trovato in 'EXTRA/'.")
-        print(f"\n{RED}{BOLD}[X] [{SCRIPT_NAME}] Nessun file 'font.ttf' trovato nella cartella 'EXTRA/'.{RESET}", file=sys.stderr)
-        print(f"{YELLOW}[!] Inserisci 'font.ttf' nella cartella 'EXTRA/' prima di proseguire.{RESET}")
+        logger.warning(
+            f"[{SCRIPT_NAME}] Nessun font ('font_title.*', 'font_sub_title.*' o 'font.ttf') trovato in 'EXTRA/'."
+        )
+        print(
+            f"\n{RED}{BOLD}[X] [{SCRIPT_NAME}] Nessun file font trovato nella cartella 'EXTRA/'.{RESET}",
+            file=sys.stderr,
+        )
+        print(
+            f"{YELLOW}[!] Inserisci 'font_title.ttf' / 'font_sub_title.ttf' (oppure 'font.ttf') nella cartella 'EXTRA/' prima di proseguire.{RESET}"
+        )
         sc = input("\n👉 Premi [INVIO] per riavviare lo script (oppure '0' per uscire): ").strip().lower()
         if sc in ("0", "q", "quit", "exit"):
             print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
@@ -203,7 +243,10 @@ def attendi_logo_in_cartella_extra(extra_dir: Path, logger: logging.Logger) -> P
             logger.warning(f"[{SCRIPT_NAME}] Nessun file 'logo.*' trovato in 'EXTRA/' ({', '.join(LOGO_EXTS)}).")
             avvisato_log = True
 
-        print(f"\n{RED}{BOLD}[X] [{SCRIPT_NAME}] Nessun file 'logo.*' trovato nella cartella 'EXTRA/' ({', '.join(LOGO_EXTS)}).{RESET}", file=sys.stderr)
+        print(
+            f"\n{RED}{BOLD}[X] [{SCRIPT_NAME}] Nessun file 'logo.*' trovato nella cartella 'EXTRA/' ({', '.join(LOGO_EXTS)}).{RESET}",
+            file=sys.stderr,
+        )
         print(f"{YELLOW}[!] Inserisci un file 'logo.*' nella cartella 'EXTRA/' prima di proseguire.{RESET}")
         sc = input("\n👉 Premi [INVIO] per riavviare lo script (oppure '0' per uscire): ").strip().lower()
         if sc in ("0", "q", "quit", "exit"):
@@ -289,12 +332,19 @@ def append_audio_output_args(cmd: list[str], vid_info: dict) -> None:
         cmd.extend(["-map", "0:a?", "-c:a", "aac", "-b:a", "192k"])
 
 
+def _font_clause_for(font_file: Path | None) -> str:
+    if font_file and font_file.is_file():
+        return f"fontfile='{escape_drawtext_fontfile(font_file)}':"
+    return ""
+
+
 def build_combined_cmd(
     fmt_slug: str,
     in_video: Path,
     logo_path: Path,
     tmp_out_file: Path,
-    tmp_font: Path | None,
+    tmp_title_font: Path | None,
+    tmp_subtitle_font: Path | None,
     top_text: str,
     dynamic_text: str,
     duration_sec: float,
@@ -302,9 +352,8 @@ def build_combined_cmd(
     res: dict,
     logger: logging.Logger,
 ) -> list[str]:
-    font_clause = ""
-    if tmp_font and tmp_font.is_file():
-        font_clause = f"fontfile='{escape_drawtext_fontfile(tmp_font)}':"
+    title_font_clause = _font_clause_for(tmp_title_font)
+    subtitle_font_clause = _font_clause_for(tmp_subtitle_font)
 
     safe_top_text = escape_drawtext(top_text)
     safe_dynamic_text = escape_drawtext(dynamic_text)
@@ -353,6 +402,8 @@ def build_combined_cmd(
 
     logger.info(
         f"[{SCRIPT_NAME}] Singolo passaggio {fmt_slug} | skip_scale={skip_scale} | "
+        f"title_font='{tmp_title_font.name if tmp_title_font else 'default'}' | "
+        f"sub_font='{tmp_subtitle_font.name if tmp_subtitle_font else 'default'}' | "
         f"line_y={line_y}, base_y={base_y}, dynamic_y={dynamic_y} | "
         f"logo_size={lw}px, margin=({mx},{my}) | audio_codec='{vid_info['audio_codec']}' | end_sec={duration_sec}"
     )
@@ -381,13 +432,13 @@ def build_combined_cmd(
 
     filter_complex = (
         f"{norm_stage}"
-        f"[v_norm]drawtext={font_clause}text='{safe_top_text}':"
+        f"[v_norm]drawtext={title_font_clause}text='{safe_top_text}':"
         f"fontcolor=white:fontsize={top_fontsize}:borderw=3:bordercolor={border_color}:"
         f"x={base_x}:y={base_y}:alpha='{alpha_expr}':"
         f"enable='between(t,0,{duration_sec})'[txt_top];"
         f"[txt_top]drawbox=x={base_x}:y={line_y}:w={line_width}:h={line_height}:color=0x00FF66:t=fill:"
         f"enable='between(t,0,{duration_sec})'[line_green];"
-        f"[line_green]drawtext={font_clause}text='{safe_dynamic_text}':"
+        f"[line_green]drawtext={subtitle_font_clause}text='{safe_dynamic_text}':"
         f"fontcolor=white:fontsize={sub_fontsize}:borderw=3:bordercolor={border_color}:"
         f"x='{x_expr}':y={dynamic_y}:alpha='{alpha_expr}':"
         f"enable='between(t,0,{duration_sec})'[v_text];"
@@ -418,6 +469,16 @@ def build_combined_cmd(
         str(tmp_out_file),
     ])
     return cmd
+
+
+def _copy_font_to_tmp(src_font: Path | None, tmp_dir: Path, prefix: str, pid: int, logger: logging.Logger) -> Path | None:
+    if not src_font or not src_font.is_file():
+        return None
+    ext = src_font.suffix.lower() if src_font.suffix.lower() in FONT_EXTS else ".ttf"
+    tmp_path = tmp_dir / f"{prefix}_{pid}{ext}"
+    shutil.copy2(src_font, tmp_path)
+    logger.info(f"[{SCRIPT_NAME}] Copiato '{src_font.name}' in TMP come '{tmp_path.name}'.")
+    return tmp_path
 
 
 def main() -> None:
@@ -453,9 +514,14 @@ def main() -> None:
         logger.error(f"[{SCRIPT_NAME}] FFmpeg o FFprobe non trovati nel PATH.")
         sys.exit(1)
 
-    font_path = attendi_font_in_cartella_extra(dirs["extra"], logger, required=(fmt_slug == "1080P"))
+    title_font_path, subtitle_font_path = attendi_font_in_cartella_extra(
+        dirs["extra"], logger, required=(fmt_slug == "1080P")
+    )
     logo_path = attendi_logo_in_cartella_extra(dirs["extra"], logger)
-    logger.info(f"[{SCRIPT_NAME}] Font='{font_path or 'default'}' | Logo='{logo_path}'")
+    logger.info(
+        f"[{SCRIPT_NAME}] Font titolo='{title_font_path or 'default'}' | "
+        f"Font sottotitolo='{subtitle_font_path or 'default'}' | Logo='{logo_path}'"
+    )
 
     in_video = select_input_video(dirs["out"], dirs["final"], dirs["tmp"], args.tipo, tipo_slug, fmt_slug, args.auto)
     if not in_video or not in_video.is_file():
@@ -500,11 +566,8 @@ def main() -> None:
         if raw_sub:
             dynamic_text = raw_sub
 
-    tmp_font: Path | None = None
-    if font_path and font_path.is_file():
-        tmp_font = dirs["tmp"] / f"font_{pid}.ttf"
-        shutil.copy2(font_path, tmp_font)
-        logger.info(f"[{SCRIPT_NAME}] Copiato '{font_path.name}' in TMP come '{tmp_font.name}'.")
+    tmp_title_font = _copy_font_to_tmp(title_font_path, dirs["tmp"], "font_title", pid, logger)
+    tmp_subtitle_font = _copy_font_to_tmp(subtitle_font_path, dirs["tmp"], "font_sub_title", pid, logger)
 
     vid_info = probe_media_dimensions(in_video, is_video=True)
     total_ms = vid_info["duration_ms"]
@@ -515,7 +578,8 @@ def main() -> None:
         in_video=in_video,
         logo_path=logo_path,
         tmp_out_file=tmp_out_file,
-        tmp_font=tmp_font,
+        tmp_title_font=tmp_title_font,
+        tmp_subtitle_font=tmp_subtitle_font,
         top_text=top_text,
         dynamic_text=dynamic_text,
         duration_sec=overlay_end_sec,
@@ -573,7 +637,10 @@ def main() -> None:
         size_mb = out_file.stat().st_size / (1024 * 1024)
         logger.info(f"[{SCRIPT_NAME}] Completato con successo: '{out_file}' ({size_mb:.2f} MB)")
     finally:
-        cleanup_temp_paths([p for p in (tmp_font, tmp_out_file) if p is not None], logger)
+        cleanup_temp_paths(
+            [p for p in (tmp_title_font, tmp_subtitle_font, tmp_out_file) if p is not None],
+            logger,
+        )
 
 
 if __name__ == "__main__":

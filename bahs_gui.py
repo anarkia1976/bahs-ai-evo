@@ -38,6 +38,7 @@ from bahs_core import (
     DEFAULT_FORMAT,
     DEFAULT_SUB_TEXT,
     DEFAULT_TOP_TEXT,
+    FONT_EXTS,
     LOGO_EXTS,
     NO_MUSIC_TYPES,
     compute_system_resources,
@@ -51,7 +52,6 @@ from bahs_core import (
 DEFAULT_ICON_PACK = "lucide"
 
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
-FONT_EXTS = {".ttf", ".otf", ".ttc", ".woff", ".woff2"}
 MUSIC_EXTS = {".mp3", ".wav", ".aac", ".m4a", ".ogg", ".flac"}
 
 TEMP_VIDEO_PATTERNS = (
@@ -59,6 +59,10 @@ TEMP_VIDEO_PATTERNS = (
     "*_raw.mp4",
     "concat_*.txt",
     "font_*.ttf",
+    "font_*.otf",
+    "font_*.ttc",
+    "font_title_*",
+    "font_sub_title_*",
 )
 
 TRANSITION_CHOICES = [
@@ -250,7 +254,8 @@ class BahsGuiApp(BaseWindow):
         self._window_icon_img: tk.PhotoImage | None = None
         self._extra_logo_img: tk.PhotoImage | None = None
         self._asset_tab_logo_img: tk.PhotoImage | None = None
-        self._asset_tab_font_img: tk.PhotoImage | None = None
+        self._asset_tab_font_title_img: tk.PhotoImage | None = None
+        self._asset_tab_font_sub_img: tk.PhotoImage | None = None
         self._last_normal_geometry: str = "1180x820"
 
         self._load_settings()
@@ -1190,14 +1195,36 @@ class BahsGuiApp(BaseWindow):
         ])
         return logos[0] if logos else None
 
-    def _find_extra_font(self, extra_dir: Path) -> Path | None:
+    def _find_font_by_stem(self, extra_dir: Path, stem_target: str) -> Path | None:
         if not extra_dir.is_dir():
             return None
+        stem_low = stem_target.strip().lower()
+        fonts = sorted([
+            p for p in extra_dir.iterdir()
+            if p.is_file()
+            and p.stem.lower() == stem_low
+            and p.suffix.lower() in FONT_EXTS
+            and p.stat().st_size > 0
+        ])
+        return fonts[0] if fonts else None
+
+    def _find_extra_font_fallback(self, extra_dir: Path) -> Path | None:
+        if not extra_dir.is_dir():
+            return None
+        preferred = extra_dir / "font.ttf"
+        if preferred.is_file() and preferred.stat().st_size > 0:
+            return preferred
         fonts = sorted([
             p for p in extra_dir.iterdir()
             if p.is_file() and p.suffix.lower() in FONT_EXTS and p.stat().st_size > 0
         ])
         return fonts[0] if fonts else None
+
+    def _resolve_role_fonts(self, extra_dir: Path) -> tuple[Path | None, Path | None]:
+        fallback = self._find_extra_font_fallback(extra_dir)
+        font_title = self._find_font_by_stem(extra_dir, "font_title") or fallback
+        font_sub_title = self._find_font_by_stem(extra_dir, "font_sub_title") or fallback
+        return font_title, font_sub_title
 
     def _find_extra_music(self, base_dir: Path) -> Path | None:
         music_dir = base_dir / "MUSIC"
@@ -1224,7 +1251,13 @@ class BahsGuiApp(BaseWindow):
             tk_img = tk_img.subsample(scale, scale)
         return tk_img
 
-    def _build_font_preview_photo(self, font_path: Path, box_w: int = 230, box_h: int = 44) -> tk.PhotoImage | None:
+    def _build_font_preview_photo(
+        self,
+        font_path: Path,
+        sample_text: str = "HIGHLIGHTS · Abc 123",
+        box_w: int = 230,
+        box_h: int = 40,
+    ) -> tk.PhotoImage | None:
         if not HAS_PIL or ImageFont is None:
             return None
         try:
@@ -1237,9 +1270,8 @@ class BahsGuiApp(BaseWindow):
             draw = ImageDraw.Draw(canvas_img)
             draw.rounded_rectangle([0, 0, box_w - 1, box_h - 1], radius=6, outline=border_rgb, width=1)
 
-            sample_text = "HIGHLIGHTS · Abc 123"
             chosen_font = None
-            for size in range(24, 9, -1):
+            for size in range(22, 9, -1):
                 try:
                     candidate = ImageFont.truetype(str(font_path), size=size)
                     bbox = draw.textbbox((0, 0), sample_text, font=candidate)
@@ -1265,7 +1297,48 @@ class BahsGuiApp(BaseWindow):
         except Exception:
             return None
 
-    def _refresh_asset_tab_previews(self, logo_file: Path | None, font_file: Path | None) -> None:
+    def _apply_font_preview_widget(
+        self,
+        label_widget: tk.Label,
+        img_attr: str,
+        font_file: Path | None,
+        sample_text: str,
+    ) -> None:
+        if font_file and font_file.is_file():
+            preview_img = self._build_font_preview_photo(font_file, sample_text=sample_text, box_w=230, box_h=38)
+            if preview_img is not None:
+                setattr(self, img_attr, preview_img)
+                label_widget.configure(
+                    image=preview_img,
+                    text="",
+                    width=preview_img.width(),
+                    height=preview_img.height(),
+                )
+            else:
+                setattr(self, img_attr, None)
+                label_widget.configure(
+                    image="",
+                    text=f"Font: {font_file.name}",
+                    font=("Segoe UI", 9, "bold"),
+                    width=24,
+                    height=2,
+                )
+        else:
+            setattr(self, img_attr, None)
+            label_widget.configure(
+                image="",
+                text="Nessun font",
+                font=("Segoe UI", 8),
+                width=24,
+                height=2,
+            )
+
+    def _refresh_asset_tab_previews(
+        self,
+        logo_file: Path | None,
+        font_title_file: Path | None,
+        font_sub_file: Path | None,
+    ) -> None:
         if hasattr(self, "asset_logo_preview_lbl"):
             if logo_file and logo_file.is_file():
                 try:
@@ -1286,35 +1359,21 @@ class BahsGuiApp(BaseWindow):
                 self._asset_tab_logo_img = None
                 self.asset_logo_preview_lbl.configure(image="", text="Nessun logo", width=16, height=3)
 
-        if hasattr(self, "asset_font_preview_lbl"):
-            if font_file and font_file.is_file():
-                preview_img = self._build_font_preview_photo(font_file, box_w=230, box_h=44)
-                if preview_img is not None:
-                    self._asset_tab_font_img = preview_img
-                    self.asset_font_preview_lbl.configure(
-                        image=self._asset_tab_font_img,
-                        text="",
-                        width=self._asset_tab_font_img.width(),
-                        height=self._asset_tab_font_img.height(),
-                    )
-                else:
-                    self._asset_tab_font_img = None
-                    self.asset_font_preview_lbl.configure(
-                        image="",
-                        text=f"Font: {font_file.name}",
-                        font=("Segoe UI", 9, "bold"),
-                        width=24,
-                        height=2,
-                    )
-            else:
-                self._asset_tab_font_img = None
-                self.asset_font_preview_lbl.configure(
-                    image="",
-                    text="Nessun font",
-                    font=("Segoe UI", 8),
-                    width=24,
-                    height=2,
-                )
+        if hasattr(self, "asset_font_title_preview_lbl"):
+            self._apply_font_preview_widget(
+                self.asset_font_title_preview_lbl,
+                "_asset_tab_font_title_img",
+                font_title_file,
+                "TITOLO · Abc 123",
+            )
+
+        if hasattr(self, "asset_font_sub_preview_lbl"):
+            self._apply_font_preview_widget(
+                self.asset_font_sub_preview_lbl,
+                "_asset_tab_font_sub_img",
+                font_sub_file,
+                "Sottotitolo · Abc 123",
+            )
 
     def _stop_music_playback(self) -> None:
         proc = self.audio_proc
@@ -1382,17 +1441,23 @@ class BahsGuiApp(BaseWindow):
         extra_dir = root / "EXTRA"
 
         logo_file = self._find_extra_logo(root)
-        font_file = self._find_extra_font(extra_dir)
+        font_title_file, font_sub_file = self._resolve_role_fonts(extra_dir)
         music_file = self._find_extra_music(root)
 
         if hasattr(self, "asset_logo_lbl"):
             self.asset_logo_lbl.configure(text=f"Attuale: {logo_file.name}" if logo_file else "Attuale: nessuno")
-        if hasattr(self, "asset_font_lbl"):
-            self.asset_font_lbl.configure(text=f"Attuale: {font_file.name}" if font_file else "Attuale: nessuno")
+        if hasattr(self, "asset_font_title_lbl"):
+            self.asset_font_title_lbl.configure(
+                text=f"Attuale: {font_title_file.name}" if font_title_file else "Attuale: nessuno"
+            )
+        if hasattr(self, "asset_font_sub_lbl"):
+            self.asset_font_sub_lbl.configure(
+                text=f"Attuale: {font_sub_file.name}" if font_sub_file else "Attuale: nessuno"
+            )
         if hasattr(self, "asset_music_lbl"):
             self.asset_music_lbl.configure(text=f"Attuale: {music_file.name}" if music_file else "Attuale: nessuno")
 
-        self._refresh_asset_tab_previews(logo_file, font_file)
+        self._refresh_asset_tab_previews(logo_file, font_title_file, font_sub_file)
 
         if self.btn_play_music is not None:
             has_music = music_file is not None and music_file.is_file()
@@ -1430,12 +1495,12 @@ class BahsGuiApp(BaseWindow):
                 ("Tutti i file", "*.*"),
             ]
             title_dlg = "Seleziona Logo"
-        elif kind == "font":
+        elif kind in ("font_title", "font_sub_title"):
             filetypes = [
                 ("Font", "*.ttf *.otf *.ttc *.woff *.woff2"),
                 ("Tutti i file", "*.*"),
             ]
-            title_dlg = "Seleziona Font"
+            title_dlg = "Seleziona Font Titolo" if kind == "font_title" else "Seleziona Font Sottotitolo"
         else:
             filetypes = [
                 ("File Audio", "*.mp3 *.wav *.aac *.m4a *.ogg *.flac"),
@@ -1469,11 +1534,20 @@ class BahsGuiApp(BaseWindow):
             if moved:
                 self._append_log(f"[EXTRA] Backup in EXTRA/BACKUP/: {', '.join(moved)}\n")
             self._append_log(f"[EXTRA] Caricato {kind}: {target_path.name}\n")
-        elif kind == "font":
+        elif kind in ("font_title", "font_sub_title"):
             extra_dir.mkdir(parents=True, exist_ok=True)
-            target_path = extra_dir / src_path.name
+            backup_dir = extra_dir / "BACKUP"
+            existing_role_fonts = [
+                p for p in extra_dir.iterdir()
+                if p.is_file() and p.stem.lower() == kind and p.suffix.lower() in FONT_EXTS
+            ]
+            moved = self._backup_existing_files(backup_dir, existing_role_fonts, stamp)
+            ext = src_path.suffix.lower() if src_path.suffix.lower() in FONT_EXTS else ".ttf"
+            target_path = extra_dir / f"{kind}{ext}"
             shutil.copy2(str(src_path), str(target_path))
             self._refresh_extra_assets_status()
+            if moved:
+                self._append_log(f"[EXTRA] Backup in EXTRA/BACKUP/: {', '.join(moved)}\n")
             self._append_log(f"[EXTRA] Caricato {kind}: {target_path.name}\n")
         else:
             self._stop_music_playback()
@@ -2060,17 +2134,18 @@ class BahsGuiApp(BaseWindow):
 
     def _build_assets_tab(self, parent: ttk.Frame) -> None:
         specs = [
-            ("logo", "LG", "#06b6d4", "Logo Squadra / Evento", "asset_logo_lbl"),
-            ("font", "FN", "#a855f7", "Font Overlay Testo", "asset_font_lbl"),
-            ("music", "MS", "#ec4899", "Musica di Sottofondo", "asset_music_lbl"),
+            ("logo", "LG", "#06b6d4", "Logo Squadra / Evento", "asset_logo_lbl", "asset_logo_preview_lbl"),
+            ("font_title", "FT", "#a855f7", "Font Titolo (font_title)", "asset_font_title_lbl", "asset_font_title_preview_lbl"),
+            ("font_sub_title", "FS", "#8b5cf6", "Font Sottotitolo (font_sub_title)", "asset_font_sub_lbl", "asset_font_sub_preview_lbl"),
+            ("music", "MS", "#ec4899", "Musica di Sottofondo", "asset_music_lbl", None),
         ]
 
         muted_color = "#9aa5b4" if HAS_TTKB else "#666666"
         preview_bg = "#181b20" if HAS_TTKB else "#f1f5f9"
 
-        for kind, code, color, title, attr_name in specs:
-            box = ttk.LabelFrame(parent, padding=(10, 6))
-            box.pack(fill=X, pady=(0, 6))
+        for kind, code, color, title, lbl_attr, preview_attr in specs:
+            box = ttk.LabelFrame(parent, padding=(10, 5))
+            box.pack(fill=X, pady=(0, 5))
 
             row = ttk.Frame(box)
             row.pack(fill=X)
@@ -2086,7 +2161,7 @@ class BahsGuiApp(BaseWindow):
             status_lbl = ttk.Label(info_col, text="Attuale: -", font=("Segoe UI", 8))
             status_lbl.configure(foreground=muted_color)
             status_lbl.pack(anchor=W, pady=(1, 0))
-            setattr(self, attr_name, status_lbl)
+            setattr(self, lbl_attr, status_lbl)
 
             self._btn(
                 row,
@@ -2097,26 +2172,17 @@ class BahsGuiApp(BaseWindow):
                 icon_color="#38bdf8",
             ).pack(side=RIGHT, padx=(8, 0))
 
-            if kind == "logo":
-                self.asset_logo_preview_lbl = tk.Label(
+            if preview_attr:
+                prev_lbl = tk.Label(
                     row,
-                    text="Nessun logo",
+                    text="Anteprima",
                     bg=preview_bg,
                     fg=muted_color,
                     relief=tk.FLAT,
                     bd=0,
                 )
-                self.asset_logo_preview_lbl.pack(side=RIGHT, padx=(8, 4))
-            elif kind == "font":
-                self.asset_font_preview_lbl = tk.Label(
-                    row,
-                    text="Nessun font",
-                    bg=preview_bg,
-                    fg=muted_color,
-                    relief=tk.FLAT,
-                    bd=0,
-                )
-                self.asset_font_preview_lbl.pack(side=RIGHT, padx=(8, 4))
+                prev_lbl.pack(side=RIGHT, padx=(8, 4))
+                setattr(self, preview_attr, prev_lbl)
             elif kind == "music":
                 self.btn_play_music = self._btn(
                     row,
