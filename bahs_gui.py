@@ -50,6 +50,7 @@ from bahs_core import (
 )
 
 DEFAULT_ICON_PACK = "lucide"
+ICON_STYLE_CHOICES = ["Lineare", "Pieno", "Basket"]
 
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 MUSIC_EXTS = {".mp3", ".wav", ".aac", ".m4a", ".ogg", ".flac"}
@@ -118,97 +119,20 @@ TRANSITION_CHOICES = [
 ]
 
 ALL_STEP_SCRIPTS = [
-    (
-        "02_BAHS_merge-originals-ALL.py",
-        "02",
-        "#3b82f6",
-        "Merge Originali",
-        "Unisci i file video in IN/ in un unico flusso",
-        False,
-    ),
-    (
-        "03_BAHS_identify-timestamps-ALL.py",
-        "03",
-        "#f59e0b",
-        "Identifica Timestamp",
-        "Segna dal vivo i momenti canestro/azione",
-        True,
-    ),
-    (
-        "04_BAHS_split-original-ALL.py",
-        "04",
-        "#ef4444",
-        "Taglio Clip",
-        "Estrai le clip 1080P attorno ai timestamp salvati",
-        False,
-    ),
-    (
-        "05_BAHS_convert-clips-REEL.py",
-        "05",
-        "#a855f7",
-        "Converti REEL (YOLO)",
-        "Inquadratura dinamica 9:16 con tracking AI",
-        False,
-    ),
-    (
-        "06_BAHS_merge-clips-ALL.py",
-        "06",
-        "#10b981",
-        "Unisci Clip",
-        "Monta le clip in sequenza con transizioni",
-        False,
-    ),
-    (
-        "07_BAHS_add-music-overlay-ALL.py",
-        "07",
-        "#ec4899",
-        "Mix Musica",
-        "Aggiungi traccia audio e bilancia i volumi",
-        False,
-    ),
-    (
-        "11_BAHS_add-text-logo-overlay-ALL.py",
-        "11",
-        "#06b6d4",
-        "Testo + Logo",
-        "Applica titolo, sottotitolo e logo in uscita",
-        False,
-    ),
+    ("02_BAHS_merge-originals-ALL.py", "02", "#3b82f6", "Merge Originali", "Unisci i file video in IN/ in un unico flusso", False),
+    ("03_BAHS_identify-timestamps-ALL.py", "03", "#f59e0b", "Identifica Timestamp", "Segna dal vivo i momenti canestro/azione", True),
+    ("04_BAHS_split-original-ALL.py", "04", "#ef4444", "Taglio Clip", "Estrai le clip 1080P attorno ai timestamp salvati", False),
+    ("05_BAHS_convert-clips-REEL.py", "05", "#a855f7", "Converti REEL (YOLO)", "Inquadratura dinamica 9:16 con tracking AI", False),
+    ("06_BAHS_merge-clips-ALL.py", "06", "#10b981", "Unisci Clip", "Monta le clip in sequenza con transizioni", False),
+    ("07_BAHS_add-music-overlay-ALL.py", "07", "#ec4899", "Mix Musica", "Aggiungi traccia audio e bilancia i volumi", False),
+    ("11_BAHS_add-text-logo-overlay-ALL.py", "11", "#06b6d4", "Testo + Logo", "Applica titolo, sottotitolo e logo in uscita", False),
 ]
 
 STATUS_STYLES = {
-    "pronto": {
-        "label": "Pronto",
-        "core": "#64748b",
-        "light": "#cbd5e1",
-        "dark": "#334155",
-        "glow": "#475569",
-        "pulse": False,
-    },
-    "in_corso": {
-        "label": "In corso",
-        "core": "#f59e0b",
-        "light": "#fef3c7",
-        "dark": "#b45309",
-        "glow": "#f59e0b",
-        "pulse": True,
-    },
-    "errore": {
-        "label": "Errore",
-        "core": "#ef4444",
-        "light": "#fee2e2",
-        "dark": "#991b1b",
-        "glow": "#ef4444",
-        "pulse": True,
-    },
-    "terminato": {
-        "label": "Terminato",
-        "core": "#22c55e",
-        "light": "#dcfce7",
-        "dark": "#166534",
-        "glow": "#22c55e",
-        "pulse": True,
-    },
+    "pronto": {"label": "Pronto", "core": "#64748b", "light": "#cbd5e1", "dark": "#334155", "glow": "#475569", "pulse": False},
+    "in_corso": {"label": "In corso", "core": "#f59e0b", "light": "#fef3c7", "dark": "#b45309", "glow": "#f59e0b", "pulse": True},
+    "errore": {"label": "Errore", "core": "#ef4444", "light": "#fee2e2", "dark": "#991b1b", "glow": "#ef4444", "pulse": True},
+    "terminato": {"label": "Terminato", "core": "#22c55e", "light": "#dcfce7", "dark": "#166534", "glow": "#22c55e", "pulse": True},
 }
 
 BaseWindow = ttk.Window if HAS_TTKB else tk.Tk
@@ -231,6 +155,12 @@ def _blend_hex(c1: str, c2: str, t: float) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
+def _apply_icon_style_color(base_color: str, style_name: str) -> str:
+    style = (style_name or "Lineare").strip().lower()
+    if style == "basket":
+        return _blend_hex(base_color, "#f97316", 0.55)
+    return base_color
+
 class BahsGuiApp(BaseWindow):
     def __init__(self) -> None:
         if HAS_TTKB:
@@ -242,7 +172,9 @@ class BahsGuiApp(BaseWindow):
         self.geometry("1180x820")
         self.minsize(720, 480)
 
-        self._icon_cache: dict[tuple[str, str, int, str], tk.PhotoImage] = {}
+        self._icon_cache: dict[tuple[str, str, int, str, str], tk.PhotoImage] = {}
+        self._icon_buttons: list[tuple[ttk.Button, str, str, int]] = []
+        self.icon_style_var = tk.StringVar(value="Lineare")
 
         self.base_dir_var = tk.StringVar(value=str(Path(__file__).resolve().parent))
         self.tipo_var = tk.StringVar(value=DEFAULT_TOP_TEXT)
@@ -383,6 +315,7 @@ class BahsGuiApp(BaseWindow):
             "line_color": self.line_color_var.get(),
             "title_effect": self.title_effect_var.get(),
             "subtitle_effect": self.subtitle_effect_var.get(),
+            "icon_style": self.icon_style_var.get(),
         }
 
     def _save_settings(self) -> None:
@@ -484,6 +417,8 @@ class BahsGuiApp(BaseWindow):
                 self.title_effect_var.set(str(data["title_effect"]))
             if "subtitle_effect" in data and str(data["subtitle_effect"]) in TEXT_EFFECT_LABELS:
                 self.subtitle_effect_var.set(str(data["subtitle_effect"]))
+            if "icon_style" in data and str(data["icon_style"]) in ICON_STYLE_CHOICES:
+                self.icon_style_var.set(str(data["icon_style"]))
         except Exception as exc:
             self._append_log(f"[GUI][WARN] Impossibile caricare impostazioni: {exc}\n")
 
@@ -497,254 +432,284 @@ class BahsGuiApp(BaseWindow):
         self._save_settings()
         self.destroy()
 
-    def _draw_fallback_icon_pil(self, name: str, color: str, size: int):
+    def _draw_supersampled_icon_pil(
+        self,
+        name: str,
+        color: str,
+        size: int = 18,
+        style_name: str = "Lineare",
+    ):
         if not HAS_PIL:
             return None
-        s = max(12, int(size))
-        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+
+        target_px = max(14, int(size))
+        scale = 4
+        canvas_px = target_px * scale
+        style = (style_name or "Lineare").strip().lower()
+        filled_mode = style == "pieno"
+
+        img = Image.new("RGBA", (canvas_px, canvas_px), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
-        rgb = _hex_to_rgb(color) + (255,)
-        stroke = max(1, round(s / 10))
-        pad = max(1, round(s * 0.12))
-        x0, y0, x1, y1 = pad, pad, s - 1 - pad, s - 1 - pad
-        w = max(4, x1 - x0)
-        h = max(4, y1 - y0)
+
+        styled_hex = _apply_icon_style_color(color, style)
+        rgba = _hex_to_rgb(styled_hex) + (255,)
+        cut_rgba = _hex_to_rgb("#181b20" if HAS_TTKB else "#ffffff") + (255,)
+        stroke_w = max(4, round(canvas_px * 0.085))
+        pad = canvas_px * 0.14
+
+        x0, y0 = pad, pad
+        x1, y1 = canvas_px - pad, canvas_px - pad
+        w = x1 - x0
+        h = y1 - y0
         cx = (x0 + x1) / 2.0
         cy = (y0 + y1) / 2.0
 
         icon_key = name.strip().lower().replace("-", "_")
 
-        if icon_key in {"play_arrow", "play", "play_circle"}:
-            if icon_key == "play_circle":
-                draw.ellipse([x0, y0, x1, y1], outline=rgb, width=stroke)
-                inset = max(2, round(w * 0.28))
-                pts = [
-                    (x0 + inset + stroke * 0.4, y0 + inset),
-                    (x0 + inset + stroke * 0.4, y1 - inset),
-                    (x1 - inset + stroke * 0.4, cy),
-                ]
-            else:
-                pts = [
-                    (x0 + w * 0.18, y0 + h * 0.12),
-                    (x0 + w * 0.18, y1 - h * 0.12),
-                    (x1 - w * 0.08, cy),
-                ]
-            draw.polygon(pts, fill=rgb)
-        elif icon_key in {"stop", "square"}:
-            inset = max(1, round(w * 0.16))
-            draw.rounded_rectangle(
-                [x0 + inset, y0 + inset, x1 - inset, y1 - inset],
-                radius=max(1, stroke),
-                fill=rgb,
-            )
-        elif icon_key in {"movie", "film", "video"}:
-            draw.rounded_rectangle(
-                [x0, y0 + h * 0.08, x1, y1 - h * 0.08],
-                radius=max(1, stroke * 1.5),
-                outline=rgb,
-                width=stroke,
-            )
-            bar_y = y0 + h * 0.30
-            draw.line([(x0 + stroke, bar_y), (x1 - stroke, bar_y)], fill=rgb, width=stroke)
-            for frac in (0.33, 0.66):
-                px = x0 + w * frac
-                draw.line([(px, y0 + h * 0.08 + stroke), (px, bar_y)], fill=rgb, width=stroke)
-            tri = [
-                (cx - w * 0.12, bar_y + h * 0.14),
-                (cx - w * 0.12, y1 - h * 0.22),
-                (cx + w * 0.20, (bar_y + y1 - h * 0.08) / 2.0),
+        if icon_key in {"play_arrow", "play"}:
+            pts = [
+                (x0 + w * 0.22, y0 + h * 0.14),
+                (x0 + w * 0.22, y1 - h * 0.14),
+                (x1 - w * 0.10, cy),
             ]
-            draw.polygon(tri, fill=rgb)
+            if filled_mode or style == "basket":
+                draw.polygon(pts, fill=rgba)
+            else:
+                draw.polygon(pts, outline=rgba)
+                for _ in range(max(1, stroke_w - 1)):
+                    draw.polygon(pts, outline=rgba)
+
+        elif icon_key == "play_circle":
+            tri = [
+                (cx - w * 0.10, cy - h * 0.22),
+                (cx - w * 0.10, cy + h * 0.22),
+                (cx + w * 0.24, cy),
+            ]
+            if filled_mode:
+                draw.ellipse([x0, y0, x1, y1], fill=rgba)
+                draw.polygon(tri, fill=cut_rgba)
+            else:
+                draw.ellipse([x0, y0, x1, y1], outline=rgba, width=stroke_w)
+                draw.polygon(tri, fill=rgba)
+
+        elif icon_key in {"stop", "square"}:
+            inset = w * 0.18
+            r = max(3, round(stroke_w * 0.7))
+            box = [x0 + inset, y0 + inset, x1 - inset, y1 - inset]
+            if filled_mode or style == "basket":
+                draw.rounded_rectangle(box, radius=r, fill=rgba)
+            else:
+                draw.rounded_rectangle(box, radius=r, outline=rgba, width=stroke_w)
+
+        elif icon_key in {"movie", "film", "video"}:
+            r = max(3, round(stroke_w * 0.7))
+            box = [x0, y0 + h * 0.12, x1, y1 - h * 0.12]
+            tri = [
+                (cx - w * 0.10, cy - h * 0.16),
+                (cx - w * 0.10, cy + h * 0.16),
+                (cx + w * 0.18, cy),
+            ]
+            if filled_mode:
+                draw.rounded_rectangle(box, radius=r, fill=rgba)
+                draw.polygon(tri, fill=cut_rgba)
+            else:
+                draw.rounded_rectangle(box, radius=r, outline=rgba, width=stroke_w)
+                draw.polygon(tri, fill=rgba)
+
         elif icon_key in {"warning", "alert_triangle"}:
             pts = [
                 (cx, y0 + h * 0.06),
                 (x0, y1 - h * 0.06),
                 (x1, y1 - h * 0.06),
             ]
-            draw.polygon(pts, outline=rgb)
-            for _ in range(stroke - 1):
-                draw.polygon(pts, outline=rgb)
-            bar_x0 = cx - max(1, stroke * 0.65)
-            bar_x1 = cx + max(1, stroke * 0.65)
-            draw.rectangle([bar_x0, y0 + h * 0.36, bar_x1, y0 + h * 0.66], fill=rgb)
-            r_dot = max(1.0, stroke * 0.75)
-            dot_y = y1 - h * 0.22
-            draw.ellipse([cx - r_dot, dot_y - r_dot, cx + r_dot, dot_y + r_dot], fill=rgb)
-        elif icon_key in {"folder", "folder_open", "create_new_folder"}:
-            tab_y = y0 + h * 0.22
-            tab_x = x0 + w * 0.42
-            draw.line(
-                [(x0, tab_y), (tab_x - w * 0.08, tab_y), (tab_x, y0 + h * 0.10), (x1, y0 + h * 0.10)],
-                fill=rgb,
-                width=stroke,
-            )
-            if icon_key == "folder_open":
-                draw.polygon(
-                    [
-                        (x0, tab_y),
-                        (x1, tab_y),
-                        (x1 - w * 0.08, y1),
-                        (x0 + w * 0.08, y1),
-                    ],
-                    outline=rgb,
-                )
+            dr = max(2.5, stroke_w * 0.65)
+            dy = y1 - h * 0.20
+            if filled_mode:
+                draw.polygon(pts, fill=rgba)
+                draw.line([(cx, y0 + h * 0.36), (cx, y0 + h * 0.64)], fill=cut_rgba, width=stroke_w)
+                draw.ellipse([cx - dr, dy - dr, cx + dr, dy + dr], fill=cut_rgba)
             else:
-                draw.rounded_rectangle([x0, tab_y, x1, y1], radius=max(1, stroke), outline=rgb, width=stroke)
-            if icon_key == "create_new_folder":
-                plus_cy = (tab_y + y1) / 2.0
-                draw.line([(cx - w * 0.18, plus_cy), (cx + w * 0.18, plus_cy)], fill=rgb, width=stroke)
-                draw.line([(cx, plus_cy - h * 0.16), (cx, plus_cy + h * 0.16)], fill=rgb, width=stroke)
+                draw.polygon(pts, outline=rgba)
+                for _ in range(max(1, stroke_w - 1)):
+                    draw.polygon(pts, outline=rgba)
+                draw.line([(cx, y0 + h * 0.36), (cx, y0 + h * 0.64)], fill=rgba, width=stroke_w)
+                draw.ellipse([cx - dr, dy - dr, cx + dr, dy + dr], fill=rgba)
+
+        elif icon_key in {"folder", "folder_open", "create_new_folder"}:
+            tab_h = h * 0.16
+            tab_w = w * 0.42
+            body_top = y0 + tab_h
+            r = max(3, round(stroke_w * 0.7))
+            if filled_mode:
+                draw.rounded_rectangle([x0, y0 + h * 0.06, x0 + tab_w, body_top + r], radius=r, fill=rgba)
+                draw.rounded_rectangle([x0, body_top, x1, y1], radius=r, fill=rgba)
+            else:
+                draw.rounded_rectangle([x0, body_top, x1, y1], radius=r, outline=rgba, width=stroke_w)
+                draw.line([(x0, body_top), (x0 + tab_w, body_top)], fill=rgba, width=stroke_w)
+                if icon_key == "create_new_folder":
+                    draw.line([(cx, cy - h * 0.10), (cx, cy + h * 0.24)], fill=rgba, width=stroke_w)
+                    draw.line([(cx - w * 0.17, cy + h * 0.07), (cx + w * 0.17, cy + h * 0.07)], fill=rgba, width=stroke_w)
+
         elif icon_key == "upload":
-            draw.line([(cx, y1 - h * 0.24), (cx, y0 + h * 0.12)], fill=rgb, width=stroke)
-            draw.polygon(
-                [
-                    (cx, y0 + h * 0.08),
-                    (cx - w * 0.24, y0 + h * 0.34),
-                    (cx + w * 0.24, y0 + h * 0.34),
-                ],
-                fill=rgb,
-            )
-            draw.line([(x0 + w * 0.08, y1 - h * 0.08), (x1 - w * 0.08, y1 - h * 0.08)], fill=rgb, width=stroke)
+            draw.line([(cx, y1 - h * 0.14), (cx, y0 + h * 0.14)], fill=rgba, width=stroke_w)
+            draw.line([(cx - w * 0.24, y0 + h * 0.36), (cx, y0 + h * 0.12)], fill=rgba, width=stroke_w)
+            draw.line([(cx + w * 0.24, y0 + h * 0.36), (cx, y0 + h * 0.12)], fill=rgba, width=stroke_w)
+            draw.line([(x0 + w * 0.06, y1), (x1 - w * 0.06, y1)], fill=rgba, width=stroke_w)
+
         elif icon_key in {"delete", "trash"}:
             lid_y = y0 + h * 0.22
-            draw.line([(x0 + w * 0.08, lid_y), (x1 - w * 0.08, lid_y)], fill=rgb, width=stroke)
+            draw.line([(x0 + w * 0.08, lid_y), (x1 - w * 0.08, lid_y)], fill=rgba, width=stroke_w)
             draw.line(
                 [
                     (x0 + w * 0.34, lid_y),
-                    (x0 + w * 0.34, y0 + h * 0.08),
-                    (x1 - w * 0.34, y0 + h * 0.08),
+                    (x0 + w * 0.34, y0 + h * 0.06),
+                    (x1 - w * 0.34, y0 + h * 0.06),
                     (x1 - w * 0.34, lid_y),
                 ],
-                fill=rgb,
-                width=stroke,
+                fill=rgba,
+                width=stroke_w,
             )
-            draw.rectangle(
-                [x0 + w * 0.18, lid_y + stroke * 0.5, x1 - w * 0.18, y1 - h * 0.06],
-                outline=rgb,
-                width=stroke,
-            )
-            for fx in (0.38, 0.62):
-                lx = x0 + w * fx
-                draw.line([(lx, lid_y + h * 0.16), (lx, y1 - h * 0.18)], fill=rgb, width=stroke)
+            r_bin = max(2, round(stroke_w * 0.5))
+            box_bin = [x0 + w * 0.18, lid_y, x1 - w * 0.18, y1]
+            if filled_mode:
+                draw.rounded_rectangle(box_bin, radius=r_bin, fill=rgba)
+            else:
+                draw.rounded_rectangle(box_bin, radius=r_bin, outline=rgba, width=stroke_w)
+                draw.line([(cx - w * 0.10, lid_y + h * 0.18), (cx - w * 0.10, y1 - h * 0.16)], fill=rgba, width=stroke_w)
+                draw.line([(cx + w * 0.10, lid_y + h * 0.18), (cx + w * 0.10, y1 - h * 0.16)], fill=rgba, width=stroke_w)
+
         elif icon_key in {"refresh", "rotate_cw"}:
-            draw.arc(
-                [x0 + w * 0.08, y0 + h * 0.08, x1 - w * 0.08, y1 - h * 0.08],
-                start=35,
-                end=315,
-                fill=rgb,
-                width=stroke,
-            )
+            arc_box = [x0 + w * 0.08, y0 + h * 0.08, x1 - w * 0.08, y1 - h * 0.08]
+            draw.arc(arc_box, start=30, end=315, fill=rgba, width=stroke_w)
             draw.polygon(
                 [
-                    (x1 - w * 0.06, y0 + h * 0.28),
-                    (x1 - w * 0.28, y0 + h * 0.26),
-                    (x1 - w * 0.10, y0 + h * 0.06),
+                    (x1 - w * 0.04, y0 + h * 0.32),
+                    (x1 - w * 0.32, y0 + h * 0.28),
+                    (x1 - w * 0.08, y0 + h * 0.04),
                 ],
-                fill=rgb,
+                fill=rgba,
             )
+
         elif icon_key == "description":
             fold = w * 0.26
             pts = [
-                (x0 + w * 0.14, y0 + h * 0.06),
-                (x1 - w * 0.14 - fold, y0 + h * 0.06),
-                (x1 - w * 0.14, y0 + h * 0.06 + fold),
-                (x1 - w * 0.14, y1 - h * 0.06),
-                (x0 + w * 0.14, y1 - h * 0.06),
+                (x0 + w * 0.14, y0),
+                (x1 - w * 0.14 - fold, y0),
+                (x1 - w * 0.14, y0 + fold),
+                (x1 - w * 0.14, y1),
+                (x0 + w * 0.14, y1),
             ]
-            draw.polygon(pts, outline=rgb)
-            for idx_line, yf in enumerate((0.46, 0.66, 0.82)):
-                ly = y0 + h * yf
-                end_x = x1 - w * (0.28 if idx_line == 2 else 0.26)
-                draw.line([(x0 + w * 0.26, ly), (end_x, ly)], fill=rgb, width=max(1, stroke - 1))
+            if filled_mode:
+                draw.polygon(pts, fill=rgba)
+            else:
+                draw.polygon(pts, outline=rgba)
+                for _ in range(max(1, stroke_w - 1)):
+                    draw.polygon(pts, outline=rgba)
+                for yf in (0.48, 0.70):
+                    ly = y0 + h * yf
+                    draw.line([(x0 + w * 0.28, ly), (x1 - w * 0.28, ly)], fill=rgba, width=max(2, stroke_w - 1))
+
         elif icon_key in {"cleaning_services", "auto_delete"}:
-            draw.rounded_rectangle(
-                [x0 + w * 0.12, y0 + h * 0.14, x1 - w * 0.12, y1 - h * 0.14],
-                radius=max(1, stroke),
-                outline=rgb,
-                width=stroke,
-            )
-            draw.line([(x0 + w * 0.26, cy), (x1 - w * 0.26, cy)], fill=rgb, width=stroke)
+            r_c = max(3, round(stroke_w * 0.7))
+            box_c = [x0 + w * 0.10, y0 + h * 0.14, x1 - w * 0.10, y1 - h * 0.14]
+            if filled_mode:
+                draw.rounded_rectangle(box_c, radius=r_c, fill=rgba)
+            else:
+                draw.rounded_rectangle(box_c, radius=r_c, outline=rgba, width=stroke_w)
+                draw.line([(x0 + w * 0.24, cy), (x1 - w * 0.24, cy)], fill=rgba, width=stroke_w)
+                draw.line([(cx, y0 + h * 0.28), (cx, y1 - h * 0.28)], fill=rgba, width=stroke_w)
+
         elif icon_key == "tune":
-            for yf, xf in ((0.24, 0.34), (0.50, 0.66), (0.76, 0.42)):
-                y_line = y0 + h * yf
-                x_knob = x0 + w * xf
-                draw.line([(x0 + w * 0.08, y_line), (x1 - w * 0.08, y_line)], fill=rgb, width=stroke)
-                r_k = max(2.0, stroke * 1.15)
-                draw.ellipse([x_knob - r_k, y_line - r_k, x_knob + r_k, y_line + r_k], fill=rgb)
+            for yf, xf in ((0.25, 0.35), (0.50, 0.65), (0.75, 0.42)):
+                ly = y0 + h * yf
+                kx = x0 + w * xf
+                draw.line([(x0 + w * 0.06, ly), (x1 - w * 0.06, ly)], fill=rgba, width=stroke_w)
+                kr = max(4.0, stroke_w * 1.15)
+                draw.ellipse([kx - kr, ly - kr, kx + kr, ly + kr], fill=rgba)
+
         elif icon_key == "palette":
-            draw.ellipse([x0 + w * 0.06, y0 + h * 0.10, x1 - w * 0.06, y1 - h * 0.10], outline=rgb, width=stroke)
-            for dx, dy in ((0.34, 0.34), (0.62, 0.34), (0.34, 0.62), (0.62, 0.62)):
-                px, py = x0 + w * dx, y0 + h * dy
-                r_d = max(1.2, stroke * 0.75)
-                draw.ellipse([px - r_d, py - r_d, px + r_d, py + r_d], fill=rgb)
+            if filled_mode:
+                draw.ellipse([x0, y0 + h * 0.04, x1, y1 - h * 0.04], fill=rgba)
+            else:
+                draw.ellipse([x0, y0 + h * 0.04, x1, y1 - h * 0.04], outline=rgba, width=stroke_w)
+                for dx, dy in ((0.35, 0.36), (0.63, 0.36), (0.35, 0.64), (0.63, 0.64)):
+                    px = x0 + w * dx
+                    py = y0 + h * dy
+                    dr = max(2.5, stroke_w * 0.65)
+                    draw.ellipse([px - dr, py - dr, px + dr, py + dr], fill=rgba)
+
         elif icon_key == "memory":
-            draw.rounded_rectangle(
-                [x0 + w * 0.18, y0 + h * 0.18, x1 - w * 0.18, y1 - h * 0.18],
-                radius=max(1, stroke),
-                outline=rgb,
-                width=stroke,
-            )
-            draw.rectangle([x0 + w * 0.34, y0 + h * 0.34, x1 - w * 0.34, y1 - h * 0.34], fill=rgb)
-            for frac in (0.30, 0.50, 0.70):
-                p = w * frac
-                draw.line([(x0 + p, y0 + h * 0.04), (x0 + p, y0 + h * 0.18)], fill=rgb, width=stroke)
-                draw.line([(x0 + p, y1 - h * 0.18), (x0 + p, y1 - h * 0.04)], fill=rgb, width=stroke)
-                draw.line([(x0 + h * 0.04, y0 + p), (x0 + w * 0.18, y0 + p)], fill=rgb, width=stroke)
-                draw.line([(x1 - w * 0.18, y0 + p), (x1 - h * 0.04, y0 + p)], fill=rgb, width=stroke)
+            r_m = max(2, round(stroke_w * 0.6))
+            box_m = [x0 + w * 0.20, y0 + h * 0.20, x1 - w * 0.20, y1 - h * 0.20]
+            if filled_mode:
+                draw.rounded_rectangle(box_m, radius=r_m, fill=rgba)
+            else:
+                draw.rounded_rectangle(box_m, radius=r_m, outline=rgba, width=stroke_w)
+                draw.rectangle(
+                    [x0 + w * 0.36, y0 + h * 0.36, x1 - w * 0.36, y1 - h * 0.36],
+                    fill=rgba,
+                )
+            for frac in (0.32, 0.50, 0.68):
+                p = x0 + w * frac
+                draw.line([(p, y0), (p, y0 + h * 0.20)], fill=rgba, width=max(2, stroke_w - 1))
+                draw.line([(p, y1 - h * 0.20), (p, y1)], fill=rgba, width=max(2, stroke_w - 1))
+                py = y0 + h * frac
+                draw.line([(x0, py), (x0 + w * 0.20, py)], fill=rgba, width=max(2, stroke_w - 1))
+                draw.line([(x1 - w * 0.20, py), (x1, py)], fill=rgba, width=max(2, stroke_w - 1))
+
         else:
-            draw.rounded_rectangle([x0, y0, x1, y1], radius=max(2, s // 4), fill=rgb)
+            r_d = max(4, round(w * 0.25))
+            box_d = [x0 + w * 0.10, y0 + h * 0.10, x1 - w * 0.10, y1 - h * 0.10]
+            if filled_mode:
+                draw.rounded_rectangle(box_d, radius=r_d, fill=rgba)
+            else:
+                draw.rounded_rectangle(box_d, radius=r_d, outline=rgba, width=stroke_w)
 
-        return ImageTk.PhotoImage(img)
-
-    def _extract_tk_icon_image(self, icon_obj) -> tk.PhotoImage | None:
-        if icon_obj is None:
-            return None
-        if isinstance(icon_obj, tk.PhotoImage):
-            return icon_obj
-        for attr in ("image", "photo", "photo_image", "tk_image", "icon", "_image", "_photo"):
-            val = getattr(icon_obj, attr, None)
-            if isinstance(val, tk.PhotoImage):
-                return val
-            if val is not None:
-                nested = getattr(val, "image", None)
-                if isinstance(nested, tk.PhotoImage):
-                    return nested
-        return None
+        smooth_img = img.resize((target_px, target_px), Image.Resampling.LANCZOS)
+        return ImageTk.PhotoImage(smooth_img)
 
     def _get_ui_icon(
         self,
         name: str,
         color: str = "#38bdf8",
-        size: int = 16,
+        size: int = 18,
         pack: str = DEFAULT_ICON_PACK,
     ) -> tk.PhotoImage | None:
-        key = (pack, name, size, color)
+        style_name = self.icon_style_var.get() if hasattr(self, "icon_style_var") else "Lineare"
+        key = (pack, name, size, color, style_name)
         if key in self._icon_cache:
             return self._icon_cache[key]
 
         img: tk.PhotoImage | None = None
-
-        if HAS_TK_ICONS and MaterialIcon is not None:
-            candidates = list(dict.fromkeys([name, name.replace("_", "-"), name.replace("-", "_")]))
-            for candidate in candidates:
-                try:
-                    icon_obj = MaterialIcon(candidate, size=size, color=color)
-                    candidate_img = self._extract_tk_icon_image(icon_obj)
-                    if candidate_img is not None:
-                        img = candidate_img
-                        break
-                except Exception:
-                    continue
-
-        if img is None and HAS_PIL:
+        if HAS_PIL:
             try:
-                img = self._draw_fallback_icon_pil(name=name, color=color, size=size)
+                img = self._draw_supersampled_icon_pil(
+                    name=name,
+                    color=color,
+                    size=size,
+                    style_name=style_name,
+                )
             except Exception:
                 img = None
 
         if img is not None:
             self._icon_cache[key] = img
         return img
+
+    def _on_icon_style_changed(self, _event=None) -> None:
+        self._icon_cache.clear()
+        for btn, icon_name, icon_color, icon_size in self._icon_buttons:
+            try:
+                if btn.winfo_exists():
+                    img = self._get_ui_icon(icon_name, color=icon_color, size=icon_size)
+                    if img is not None:
+                        btn.configure(image=img, compound=LEFT)
+            except Exception:
+                pass
+        self._refresh_in_videos_status()
+        self._refresh_system_info()
+        self._refresh_extra_assets_status()
+        self._save_settings()
 
     def _build_basketball_pil_image(self, size: int = 64):
         img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -828,7 +793,7 @@ class BahsGuiApp(BaseWindow):
         bootstyle: str = "secondary",
         icon_name: str | None = None,
         icon_color: str = "#e2e8f0",
-        icon_size: int = 15,
+        icon_size: int = 18,
         icon_pack: str = DEFAULT_ICON_PACK,
         **kwargs,
     ):
@@ -837,9 +802,14 @@ class BahsGuiApp(BaseWindow):
         if icon_img is not None:
             extra["image"] = icon_img
             extra["compound"] = LEFT
-        if HAS_TTKB:
-            return ttk.Button(parent, text=text, command=command, bootstyle=bootstyle, **extra, **kwargs)
-        return ttk.Button(parent, text=text, command=command, **extra, **kwargs)
+        btn = (
+            ttk.Button(parent, text=text, command=command, bootstyle=bootstyle, **extra, **kwargs)
+            if HAS_TTKB
+            else ttk.Button(parent, text=text, command=command, **extra, **kwargs)
+        )
+        if icon_name:
+            self._icon_buttons.append((btn, icon_name, icon_color, icon_size))
+        return btn
 
     def _make_step_badge(self, parent, code: str, color: str) -> tk.Canvas:
         bg_panel = "#22252a" if HAS_TTKB else parent.cget("background")
@@ -1091,14 +1061,14 @@ class BahsGuiApp(BaseWindow):
         count = len(videos)
         if count > 0:
             voce = "video pronto e disponibile" if count == 1 else "video pronti e disponibili"
-            icon_img = self._get_ui_icon("movie", color="#38bdf8", size=16)
+            icon_img = self._get_ui_icon("movie", color="#38bdf8", size=18)
             self.in_status_lbl.configure(
                 text=f" Cartella IN: {count} {voce}",
                 image=icon_img if icon_img else "",
                 compound=LEFT if icon_img else "none",
             )
         else:
-            icon_img = self._get_ui_icon("warning", color="#f59e0b", size=16)
+            icon_img = self._get_ui_icon("warning", color="#f59e0b", size=18)
             self.in_status_lbl.configure(
                 text=" Cartella IN: 0 video pronti e disponibili",
                 image=icon_img if icon_img else "",
@@ -1797,7 +1767,18 @@ class BahsGuiApp(BaseWindow):
             bootstyle="secondary-outline",
             icon_name="create_new_folder",
             icon_color="#94a3b8",
-        ).pack(side=LEFT)
+        ).pack(side=LEFT, padx=(0, 8))
+
+        ttk.Label(row_dir, text="Stile Icone:").pack(side=LEFT, padx=(0, 4))
+        icon_style_combo = ttk.Combobox(
+            row_dir,
+            textvariable=self.icon_style_var,
+            values=ICON_STYLE_CHOICES,
+            state="readonly",
+            width=9,
+        )
+        icon_style_combo.pack(side=LEFT)
+        icon_style_combo.bind("<<ComboboxSelected>>", self._on_icon_style_changed)
 
         self.sys_label = ttk.Label(left_info, text="")
         self.sys_label.pack(anchor=W, pady=(5, 0))
@@ -1849,9 +1830,9 @@ class BahsGuiApp(BaseWindow):
         tab_adv = ttk.Frame(notebook, padding=8)
         tab_assets = ttk.Frame(notebook, padding=8)
 
-        icon_pipe = self._get_ui_icon("play_circle", color="#f97316", size=16)
-        icon_adv = self._get_ui_icon("tune", color="#38bdf8", size=16)
-        icon_assets = self._get_ui_icon("palette", color="#ec4899", size=16)
+        icon_pipe = self._get_ui_icon("play_circle", color="#f97316", size=18)
+        icon_adv = self._get_ui_icon("tune", color="#38bdf8", size=18)
+        icon_assets = self._get_ui_icon("palette", color="#ec4899", size=18)
 
         notebook.add(tab_pipe, text=" Pipeline & Step ", image=icon_pipe or "", compound=LEFT if icon_pipe else "none")
         notebook.add(tab_adv, text=" Parametri Avanzati ", image=icon_adv or "", compound=LEFT if icon_adv else "none")
@@ -2050,7 +2031,7 @@ class BahsGuiApp(BaseWindow):
                 bootstyle="primary-outline",
                 icon_name="play_arrow",
                 icon_color="#38bdf8",
-                icon_size=14,
+                icon_size=16,
             ).grid(row=0, column=2, rowspan=2, padx=(8, 0))
 
         steps_box.columnconfigure(0, weight=1, uniform="steps_col")
@@ -2367,7 +2348,7 @@ class BahsGuiApp(BaseWindow):
 
     def _refresh_system_info(self) -> None:
         res = compute_system_resources()
-        icon_cpu = self._get_ui_icon("memory", color="#38bdf8", size=15)
+        icon_cpu = self._get_ui_icon("memory", color="#38bdf8", size=17)
         extra = {"image": icon_cpu, "compound": LEFT} if icon_cpu else {}
         self.sys_label.configure(
             text=(
