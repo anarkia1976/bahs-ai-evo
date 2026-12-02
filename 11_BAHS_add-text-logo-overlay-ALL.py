@@ -57,6 +57,21 @@ REEL_LOGO_MARGIN_X = 36
 REEL_LOGO_MARGIN_Y = 48
 
 TEXT_DISPLAY_DURATION_SEC = 15.0
+DEFAULT_LINE_COLOR = "#00FF66"
+
+
+def normalize_ffmpeg_color(raw_color: str, fallback: str = DEFAULT_LINE_COLOR) -> str:
+    val = (raw_color or "").strip()
+    if val.lower().startswith("0x") and len(val) == 8:
+        hex_part = val[2:]
+        if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+            return f"0x{hex_part.upper()}"
+    if val.startswith("#") and len(val) == 7:
+        hex_part = val[1:]
+        if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+            return f"0x{hex_part.upper()}"
+    fb = fallback.lstrip("#")
+    return f"0x{fb.upper()}"
 
 
 def is_non_highlights_mode(tipo_raw: str) -> bool:
@@ -156,7 +171,7 @@ def measure_text_width_px(text: str, font_path: Path | None, font_size: int) -> 
                 bbox = pil_font.getbbox(clean_text)
                 measured = int(round(bbox[2] - bbox[0]))
             if measured > 0:
-                return measured + 6  # compensazione borderw=3
+                return measured + 6
         except Exception:
             pass
 
@@ -401,6 +416,7 @@ def build_combined_cmd(
     tmp_subtitle_font: Path | None,
     top_text: str,
     dynamic_text: str,
+    line_color_hex: str,
     duration_sec: float,
     vid_info: dict,
     res: dict,
@@ -408,6 +424,7 @@ def build_combined_cmd(
 ) -> list[str]:
     title_font_clause = _font_clause_for(tmp_title_font)
     subtitle_font_clause = _font_clause_for(tmp_subtitle_font)
+    ffmpeg_line_color = normalize_ffmpeg_color(line_color_hex)
 
     safe_top_text = escape_drawtext(top_text)
     safe_dynamic_text = escape_drawtext(dynamic_text)
@@ -480,7 +497,7 @@ def build_combined_cmd(
         f"[{SCRIPT_NAME}] Singolo passaggio {fmt_slug} | skip_scale={skip_scale} | "
         f"title_font='{tmp_title_font.name if tmp_title_font else 'default'}' | "
         f"sub_font='{tmp_subtitle_font.name if tmp_subtitle_font else 'default'}' | "
-        f"top_w={top_w_px}px, sub_w={sub_w_px}px, line_width={line_width}px | "
+        f"top_w={top_w_px}px, sub_w={sub_w_px}px, line_width={line_width}px, line_color={ffmpeg_line_color} | "
         f"line_y={line_y}, base_y={base_y}, dynamic_y={dynamic_y} | "
         f"logo_size={lw}px, margin=({mx},{my}) | audio_codec='{vid_info['audio_codec']}' | end_sec={duration_sec}"
     )
@@ -513,9 +530,9 @@ def build_combined_cmd(
         f"fontcolor=white:fontsize={top_fontsize}:borderw=3:bordercolor={border_color}:"
         f"x={base_x}:y={base_y}:alpha='{alpha_expr}':"
         f"enable='between(t,0,{duration_sec})'[txt_top];"
-        f"[txt_top]drawbox=x={base_x}:y={line_y}:w={line_width}:h={line_height}:color=0x00FF66:t=fill:"
-        f"enable='between(t,0,{duration_sec})'[line_green];"
-        f"[line_green]drawtext={subtitle_font_clause}text='{safe_dynamic_text}':"
+        f"[txt_top]drawbox=x={base_x}:y={line_y}:w={line_width}:h={line_height}:color={ffmpeg_line_color}:t=fill:"
+        f"enable='between(t,0,{duration_sec})'[line_sep];"
+        f"[line_sep]drawtext={subtitle_font_clause}text='{safe_dynamic_text}':"
         f"fontcolor=white:fontsize={sub_fontsize}:borderw=3:bordercolor={border_color}:"
         f"x='{x_expr}':y={dynamic_y}:alpha='{alpha_expr}':"
         f"enable='between(t,0,{duration_sec})'[v_text];"
@@ -567,6 +584,7 @@ def main() -> None:
     parser.add_argument("--sottotitolo", default=DEFAULT_SUB_TEXT)
     parser.add_argument("--formato", default="1080P")
     parser.add_argument("--duration", type=float, default=TEXT_DISPLAY_DURATION_SEC)
+    parser.add_argument("--line-color", default=DEFAULT_LINE_COLOR)
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
 
@@ -582,7 +600,7 @@ def main() -> None:
     logger.info(
         f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | "
         f"sottotitolo='{args.sottotitolo}' | formato='{fmt_slug}' | duration={args.duration} | "
-        f"auto={args.auto} | risorse={res}"
+        f"line_color='{args.line_color}' | auto={args.auto} | risorse={res}"
     )
 
     ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=True)
@@ -659,6 +677,7 @@ def main() -> None:
         tmp_subtitle_font=tmp_subtitle_font,
         top_text=top_text,
         dynamic_text=dynamic_text,
+        line_color_hex=args.line_color,
         duration_sec=overlay_end_sec,
         vid_info=vid_info,
         res=res,

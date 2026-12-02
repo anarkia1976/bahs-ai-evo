@@ -54,6 +54,21 @@ DEFAULT_ICON_PACK = "lucide"
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 MUSIC_EXTS = {".mp3", ".wav", ".aac", ".m4a", ".ogg", ".flac"}
 
+LINE_COLOR_CHOICES: dict[str, str] = {
+    "Verde Neon (#00FF66)": "#00FF66",
+    "Arancione Basket (#F97316)": "#F97316",
+    "Ciano Elettrico (#06B6D4)": "#06B6D4",
+    "Blu Reale (#3B82F6)": "#3B82F6",
+    "Rosso Fuoco (#EF4444)": "#EF4444",
+    "Giallo Oro (#FACC15)": "#FACC15",
+    "Magenta (#EC4899)": "#EC4899",
+    "Viola (#A855F7)": "#A855F7",
+    "Bianco Puro (#FFFFFF)": "#FFFFFF",
+    "Grigio Chiaro (#CBD5E1)": "#CBD5E1",
+    "Nero (#111827)": "#111827",
+}
+DEFAULT_LINE_COLOR_LABEL = "Verde Neon (#00FF66)"
+
 TEMP_VIDEO_PATTERNS = (
     "*.part.mp4",
     "*_raw.mp4",
@@ -235,6 +250,7 @@ class BahsGuiApp(BaseWindow):
         self.flash_var = tk.BooleanVar(value=False)
         self.no_fade_var = tk.BooleanVar(value=False)
         self.duration_var = tk.StringVar(value="15.0")
+        self.line_color_var = tk.StringVar(value=DEFAULT_LINE_COLOR_LABEL)
 
         self.gui_log_file: Path | None = None
         self.log_queue: queue.Queue[str] = queue.Queue()
@@ -272,6 +288,28 @@ class BahsGuiApp(BaseWindow):
         self._refresh_extra_assets_status()
         self._poll_log_queue()
         self._apply_windows_dark_titlebar()
+
+    def _effective_line_color_hex(self) -> str:
+        raw = self.line_color_var.get().strip()
+        if raw in LINE_COLOR_CHOICES:
+            return LINE_COLOR_CHOICES[raw]
+        if "(" in raw and raw.endswith(")"):
+            inside = raw.rsplit("(", 1)[-1][:-1].strip()
+            if inside.startswith("#") and len(inside) == 7:
+                return inside
+        if raw.startswith("#") and len(raw) == 7:
+            return raw
+        return LINE_COLOR_CHOICES[DEFAULT_LINE_COLOR_LABEL]
+
+    def _on_line_color_changed(self) -> None:
+        hex_col = self._effective_line_color_hex()
+        if hasattr(self, "asset_line_color_lbl"):
+            self.asset_line_color_lbl.configure(text=f"Attuale: {self.line_color_var.get()}")
+        if hasattr(self, "asset_line_color_preview"):
+            self.asset_line_color_preview.delete("all")
+            self.asset_line_color_preview.create_rectangle(
+                6, 13, 94, 21, fill=hex_col, outline="#334155", width=1
+            )
 
     def _on_window_configure(self, event) -> None:
         if event.widget is self:
@@ -319,6 +357,7 @@ class BahsGuiApp(BaseWindow):
             "flash": bool(self.flash_var.get()),
             "no_fade": bool(self.no_fade_var.get()),
             "duration": self.duration_var.get(),
+            "line_color": self.line_color_var.get(),
         }
 
     def _save_settings(self) -> None:
@@ -414,6 +453,8 @@ class BahsGuiApp(BaseWindow):
                 self.no_fade_var.set(bool(data["no_fade"]))
             if "duration" in data:
                 self.duration_var.set(str(data["duration"]))
+            if "line_color" in data and str(data["line_color"]) in LINE_COLOR_CHOICES:
+                self.line_color_var.set(str(data["line_color"]))
         except Exception as exc:
             self._append_log(f"[GUI][WARN] Impossibile caricare impostazioni: {exc}\n")
 
@@ -1458,6 +1499,7 @@ class BahsGuiApp(BaseWindow):
             self.asset_music_lbl.configure(text=f"Attuale: {music_file.name}" if music_file else "Attuale: nessuno")
 
         self._refresh_asset_tab_previews(logo_file, font_title_file, font_sub_file)
+        self._on_line_color_changed()
 
         if self.btn_play_music is not None:
             has_music = music_file is not None and music_file.is_file()
@@ -2137,6 +2179,7 @@ class BahsGuiApp(BaseWindow):
             ("logo", "LG", "#06b6d4", "Logo Squadra / Evento", "asset_logo_lbl", "asset_logo_preview_lbl"),
             ("font_title", "FT", "#a855f7", "Font Titolo (font_title)", "asset_font_title_lbl", "asset_font_title_preview_lbl"),
             ("font_sub_title", "FS", "#8b5cf6", "Font Sottotitolo (font_sub_title)", "asset_font_sub_lbl", "asset_font_sub_preview_lbl"),
+            ("line_color", "LN", "#22c55e", "Colore Linea di Separazione", "asset_line_color_lbl", "asset_line_color_preview"),
             ("music", "MS", "#ec4899", "Musica di Sottofondo", "asset_music_lbl", None),
         ]
 
@@ -2162,6 +2205,29 @@ class BahsGuiApp(BaseWindow):
             status_lbl.configure(foreground=muted_color)
             status_lbl.pack(anchor=W, pady=(1, 0))
             setattr(self, lbl_attr, status_lbl)
+
+            if kind == "line_color":
+                color_combo = ttk.Combobox(
+                    row,
+                    textvariable=self.line_color_var,
+                    values=list(LINE_COLOR_CHOICES.keys()),
+                    state="readonly",
+                    width=26,
+                )
+                color_combo.pack(side=RIGHT, padx=(8, 0))
+                color_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_line_color_changed())
+
+                line_prev = tk.Canvas(
+                    row,
+                    width=100,
+                    height=34,
+                    bg=preview_bg,
+                    highlightthickness=0,
+                    bd=0,
+                )
+                line_prev.pack(side=RIGHT, padx=(8, 4))
+                setattr(self, preview_attr, line_prev)
+                continue
 
             self._btn(
                 row,
@@ -2354,7 +2420,10 @@ class BahsGuiApp(BaseWindow):
             if self.no_fade_var.get():
                 cmd.append("--no-fade")
         elif script_name == "11_BAHS_add-text-logo-overlay-ALL.py":
-            cmd.extend(["--duration", self.duration_var.get().strip() or "15.0"])
+            cmd.extend([
+                "--duration", self.duration_var.get().strip() or "15.0",
+                "--line-color", self._effective_line_color_hex(),
+            ])
 
         if auto:
             cmd.append("--auto")
