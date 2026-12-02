@@ -45,6 +45,7 @@ ASPECT_RATIO = TARGET_W / TARGET_H
 MAX_LINE_WIDTH = 80
 
 DEFAULT_MODEL = "yolo26x.pt"
+FALLBACK_DOWNLOAD_MODEL = "yolo11x.pt"
 DEFAULT_DEVICE = "auto"
 DEFAULT_CONF = 0.40
 DEFAULT_ALPHA = 0.10
@@ -83,23 +84,106 @@ def parse_imgsz_arg(val: str | int | None, fallback: int = DEFAULT_IMGSZ) -> int
         return fallback
 
 
-def trova_modello_yolo(model_arg: str, model_dir: Path, logger: logging.Logger) -> Path | None:
+def _download_single_weight(asset_name: str, dest_path: Path, tmp_dir: Path, logger: logging.Logger) -> bool:
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    dl_work_dir = tmp_dir / f"dl_{os.getpid()}_{threading.get_ident()}"
+    dl_work_dir.mkdir(parents=True, exist_ok=True)
+    staged_file = tmp_dir / f"{asset_name}.{os.getpid()}.part"
+    prev_cwd = Path.cwd()
+
+    try:
+        from ultralytics.utils.downloads import attempt_download_asset  # type: ignore
+
+        os.chdir(dl_work_dir)
+        try:
+            downloaded_raw = attempt_download_asset(asset_name)
+        finally:
+            os.chdir(prev_cwd)
+
+        downloaded_path = Path(downloaded_raw) if downloaded_raw else (dl_work_dir / asset_name)
+        if not downloaded_path.is_absolute():
+            cand_in_dl = dl_work_dir / downloaded_path
+            if cand_in_dl.is_file():
+                downloaded_path = cand_in_dl
+            elif (prev_cwd / downloaded_path).is_file():
+                downloaded_path = prev_cwd / downloaded_path
+
+        if not downloaded_path.is_file() or downloaded_path.stat().st_size == 0:
+            return False
+
+        shutil.copy2(str(downloaded_path), str(staged_file))
+        if not staged_file.is_file() or staged_file.stat().st_size == 0:
+            return False
+
+        os.replace(staged_file, dest_path)
+        logger.info(f"[{SCRIPT_NAME}] Modello scaricato in '{dest_path}' ({dest_path.stat().st_size / (1024 * 1024):.1f} MB).")
+        return True
+    except Exception as exc:
+        logger.warning(f"[{SCRIPT_NAME}] Download fallito per '{asset_name}': {exc}")
+        return False
+    finally:
+        try:
+            if Path.cwd() != prev_cwd:
+                os.chdir(prev_cwd)
+        except Exception:
+            pass
+        cleanup_temp_paths([staged_file, dl_work_dir], logger)
+
+
+def scarica_modello_yolo(model_arg: str, model_dir: Path, tmp_dir: Path, logger: logging.Logger) -> Path | None:
+    raw_name = Path(model_arg).name.strip() or DEFAULT_MODEL
+    if not Path(raw_name).suffix:
+        raw_name = f"{raw_name}.pt"
+
+    target_path = model_dir / raw_name
+    candidates: list[str] = [raw_name]
+    if raw_name.lower() != FALLBACK_DOWNLOAD_MODEL.lower():
+        candidates.append(FALLBACK_DOWNLOAD_MODEL)
+
+    print(f"[{SCRIPT_NAME}] Modello '{raw_name}' non trovato in 'EXTRA/MODEL/': avvio download...", flush=True)
+    logger.info(f"[{SCRIPT_NAME}] Modello '{raw_name}' assente in '{model_dir}': tentativo download ({candidates}).")
+
+    for cand_name in candidates:
+        dest = target_path if cand_name == raw_name else (model_dir / cand_name)
+        if cand_name != raw_name:
+            print(f"[{SCRIPT_NAME}] Ripiego sul download del modello '{cand_name}' in 'EXTRA/MODEL/'...", flush=True)
+            logger.info(f"[{SCRIPT_NAME}] Fallback download su '{cand_name}' -> '{dest}'.")
+
+        if _download_single_weight(cand_name, dest, tmp_dir, logger) and dest.is_file() and dest.stat().st_size > 0:
+            print(f"[{SCRIPT_NAME}] Modello pronto in 'EXTRA/MODEL/{dest.name}'.", flush=True)
+            return dest.resolve()
+
+    return None
+
+
+def trova_modello_yolo(
+    model_arg: str,
+    model_dir: Path,
+    tmp_dir: Path,
+    logger: logging.Logger,
+    auto_download: bool = True,
+) -> Path | None:
     cand = Path(model_arg)
     if cand.is_file():
         return cand.resolve()
 
     in_model_dir = model_dir / model_arg
-    if in_model_dir.is_file():
+    if in_model_dir.is_file() and in_model_dir.stat().st_size > 0:
         return in_model_dir.resolve()
 
     if model_dir.is_dir():
         found = sorted([
             p for p in model_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in MODEL_EXTS
+            if p.is_file() and p.suffix.lower() in MODEL_EXTS and p.stat().st_size > 0
         ])
         if found:
             logger.info(f"[{SCRIPT_NAME}] Modello '{model_arg}' non trovato direttamente: uso '{found[0].name}' da EXTRA/MODEL/.")
             return found[0].resolve()
+
+    if auto_download:
+        return scarica_modello_yolo(model_arg, model_dir, tmp_dir, logger)
 
     return None
 
@@ -511,6 +595,7 @@ def main() -> None:
     parser.add_argument("--imgsz", default=str(DEFAULT_IMGSZ))
     parser.add_argument("--before", type=float, default=DEFAULT_BEFORE)
     parser.add_argument("--after", type=float, default=DEFAULT_AFTER)
+    parser.add_argument("--no-download", action="store_true", help="Non scarica il modello se assente in EXTRA/MODEL/")
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
 
@@ -533,17 +618,25 @@ def main() -> None:
 
     ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=True)
     if not ffmpeg_ok:
-        print(f"{RED}[X] [{SCRIPT_NAME}] FFmpeg o FFprobe non trovati nel PATH.{RESET}", file=sys.stderr)
-        logger.error(f"[{SCRIPT_NAME}] FFmpeg o FFprobe non trovati nel PATH.")
+        plain_err = f"[ERRORE] [{SCRIPT_NAME}] FFmpeg o FFprobe non trovati nel PATH."
+        print(plain_err, file=sys.stderr)
+        logger.error(plain_err)
         sys.exit(1)
 
-    model_path = trova_modello_yolo(args.model, dirs["model"], logger)
+    model_path = trova_modello_yolo(
+        args.model,
+        dirs["model"],
+        dirs["tmp"],
+        logger,
+        auto_download=not args.no_download,
+    )
     if not model_path or not model_path.is_file():
-        print(
-            f"{RED}[X] [{SCRIPT_NAME}] Modello YOLO '{args.model}' non trovato in 'EXTRA/MODEL/' ({', '.join(MODEL_EXTS)}).{RESET}",
-            file=sys.stderr,
+        plain_err = (
+            f"[ERRORE] [{SCRIPT_NAME}] Modello YOLO '{args.model}' non disponibile in 'EXTRA/MODEL/' "
+            f"({', '.join(MODEL_EXTS)})."
         )
-        logger.error(f"[{SCRIPT_NAME}] Modello YOLO '{args.model}' non trovato in '{dirs['model']}'.")
+        print(plain_err, file=sys.stderr)
+        logger.error(plain_err)
         sys.exit(1)
 
     clips_1080 = crea_clip_1080p_se_mancano(
@@ -558,15 +651,17 @@ def main() -> None:
         logger=logger,
     )
     if not clips_1080:
-        print(f"{RED}[X] [{SCRIPT_NAME}] Nessuna clip 1080P disponibile in 'OUT/' per '{tipo_slug}'.{RESET}", file=sys.stderr)
-        logger.error(f"[{SCRIPT_NAME}] Nessuna clip 1080P disponibile in '{dirs['out']}' per '{tipo_slug}'.")
+        plain_err = f"[ERRORE] [{SCRIPT_NAME}] Nessuna clip 1080P disponibile in 'OUT/' per '{tipo_slug}'."
+        print(plain_err, file=sys.stderr)
+        logger.error(plain_err)
         sys.exit(1)
 
     try:
         model = get_yolo_model(model_path, gpu_info["primary_device"], logger)
     except Exception as exc:
-        print(f"{RED}[X] [{SCRIPT_NAME}] Impossibile caricare modello '{model_path.name}': {exc}{RESET}", file=sys.stderr)
-        logger.error(f"[{SCRIPT_NAME}] Errore caricamento modello '{model_path}': {exc}")
+        plain_err = f"[ERRORE] [{SCRIPT_NAME}] Impossibile caricare modello '{model_path.name}': {exc}"
+        print(plain_err, file=sys.stderr)
+        logger.error(plain_err)
         sys.exit(1)
 
     active_clips: list[tuple[Path, Path, Path]] = []
@@ -649,7 +744,9 @@ def main() -> None:
                     bar.update(1)
 
     if errors:
-        print(f"\n{RED}[X] [{SCRIPT_NAME}] Errori su {len(errors)} clip (log: {log_file.name}).{RESET}", file=sys.stderr)
+        plain_err = f"[ERRORE] [{SCRIPT_NAME}] Errori su {len(errors)} clip (log: {log_file.name})."
+        print(f"\n{plain_err}", file=sys.stderr)
+        logger.error(plain_err)
         sys.exit(1)
 
     logger.info(f"[{SCRIPT_NAME}] Completato con successo ({len(active_clips)} clip REEL convertite).")
