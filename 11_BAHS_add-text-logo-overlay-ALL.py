@@ -9,6 +9,15 @@ import subprocess
 from pathlib import Path
 from tqdm import tqdm
 
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    HAS_PIL = True
+except ImportError:
+    Image = None
+    ImageDraw = None
+    ImageFont = None
+    HAS_PIL = False
+
 from bahs_core import (
     BOLD,
     DEFAULT_SUB_TEXT,
@@ -128,6 +137,51 @@ def get_scaled_logo_height(logo_path: Path, target_w: int) -> int:
             scaled_h += 1
         return scaled_h
     return target_w
+
+
+def measure_text_width_px(text: str, font_path: Path | None, font_size: int) -> int:
+    clean_text = text.strip()
+    if not clean_text:
+        return 0
+
+    if HAS_PIL and ImageFont is not None and font_path and font_path.is_file():
+        try:
+            pil_font = ImageFont.truetype(str(font_path), size=int(font_size))
+            if Image is not None and ImageDraw is not None:
+                dummy_img = Image.new("L", (16, 16), 0)
+                draw = ImageDraw.Draw(dummy_img)
+                bbox = draw.textbbox((0, 0), clean_text, font=pil_font)
+                measured = int(round(bbox[2] - bbox[0]))
+            else:
+                bbox = pil_font.getbbox(clean_text)
+                measured = int(round(bbox[2] - bbox[0]))
+            if measured > 0:
+                return measured + 6  # compensazione borderw=3
+        except Exception:
+            pass
+
+    return int(round(len(clean_text) * font_size * 0.58)) + 6
+
+
+def compute_dynamic_line_width(
+    top_text: str,
+    dynamic_text: str,
+    top_font_path: Path | None,
+    sub_font_path: Path | None,
+    top_fontsize: int,
+    sub_fontsize: int,
+    min_width: int,
+    max_width: int,
+    extra_padding: int,
+) -> tuple[int, int, int]:
+    top_w = measure_text_width_px(top_text, top_font_path, top_fontsize)
+    sub_w = measure_text_width_px(dynamic_text, sub_font_path, sub_fontsize)
+    longest_text_w = max(top_w, sub_w)
+    raw_line_w = longest_text_w + max(0, int(extra_padding))
+    clamped_w = max(int(min_width), min(int(max_width), raw_line_w))
+    if clamped_w % 2 != 0:
+        clamped_w += 1
+    return clamped_w, top_w, sub_w
 
 
 def is_video_already_normalized(vid_info: dict, target_w: int, target_h: int) -> bool:
@@ -370,10 +424,21 @@ def build_combined_cmd(
         line_y = 1380
         base_y = line_y - 70
         dynamic_y = line_y + 22
-        line_width = 720
-        start_x = -1120
         top_fontsize = 58
         sub_fontsize = 42
+        max_line_w = REEL_WIDTH - (base_x * 2)
+        line_width, top_w_px, sub_w_px = compute_dynamic_line_width(
+            top_text=top_text,
+            dynamic_text=dynamic_text,
+            top_font_path=tmp_title_font,
+            sub_font_path=tmp_subtitle_font,
+            top_fontsize=top_fontsize,
+            sub_fontsize=sub_fontsize,
+            min_width=220,
+            max_width=max_line_w,
+            extra_padding=28,
+        )
+        start_x = -1120
         border_color = "black@0.85"
         pad_extra = ":color=black,setsar=1"
         extra_mux_args = ["-movflags", "+faststart"]
@@ -389,10 +454,21 @@ def build_combined_cmd(
         line_y = logo_center_y - (line_height // 2)
         base_y = line_y - 72
         dynamic_y = line_y + 24
-        line_width = 750
-        start_x = -1600
         top_fontsize = 64
         sub_fontsize = 58
+        max_line_w = FHD_WIDTH - base_x - (lw + mx + 40)
+        line_width, top_w_px, sub_w_px = compute_dynamic_line_width(
+            top_text=top_text,
+            dynamic_text=dynamic_text,
+            top_font_path=tmp_title_font,
+            sub_font_path=tmp_subtitle_font,
+            top_fontsize=top_fontsize,
+            sub_fontsize=sub_fontsize,
+            min_width=260,
+            max_width=max_line_w,
+            extra_padding=36,
+        )
+        start_x = -1600
         border_color = "black"
         pad_extra = ""
         extra_mux_args = []
@@ -404,6 +480,7 @@ def build_combined_cmd(
         f"[{SCRIPT_NAME}] Singolo passaggio {fmt_slug} | skip_scale={skip_scale} | "
         f"title_font='{tmp_title_font.name if tmp_title_font else 'default'}' | "
         f"sub_font='{tmp_subtitle_font.name if tmp_subtitle_font else 'default'}' | "
+        f"top_w={top_w_px}px, sub_w={sub_w_px}px, line_width={line_width}px | "
         f"line_y={line_y}, base_y={base_y}, dynamic_y={dynamic_y} | "
         f"logo_size={lw}px, margin=({mx},{my}) | audio_codec='{vid_info['audio_codec']}' | end_sec={duration_sec}"
     )
