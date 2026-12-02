@@ -372,8 +372,8 @@ def build_combined_cmd(
         dynamic_y = line_y + 22
         line_width = 720
         start_x = -1120
-        top_fontsize = 56
-        sub_fontsize = 44
+        top_fontsize = 58
+        sub_fontsize = 42
         border_color = "black@0.85"
         pad_extra = ":color=black,setsar=1"
         extra_mux_args = ["-movflags", "+faststart"]
@@ -392,7 +392,7 @@ def build_combined_cmd(
         line_width = 750
         start_x = -1600
         top_fontsize = 64
-        sub_fontsize = 64
+        sub_fontsize = 58
         border_color = "black"
         pad_extra = ""
         extra_mux_args = []
