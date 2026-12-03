@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import shutil
@@ -24,6 +25,7 @@ from bahs_core import (
     DEFAULT_TOP_TEXT,
     FONT_EXTS,
     LOGO_EXTS,
+    NO_MUSIC_TYPES,
     RED,
     RESET,
     YELLOW,
@@ -157,10 +159,14 @@ def is_non_highlights_mode(tipo_raw: str) -> bool:
     return tipo_raw.strip().upper() != "HIGHLIGHTS"
 
 
-def parse_video_flags(video_path: Path) -> tuple[bool, bool, str]:
+def parse_video_flags(video_path: Path, tipo_raw: str = "HIGHLIGHTS") -> tuple[bool, bool, str]:
     fade, effect_slug = extract_stage_effect(video_path, default_fade=True)
-    has_music = "_music" in video_path.name.lower()
-    return fade, has_music, effect_slug
+    if tipo_raw.strip().upper() in NO_MUSIC_TYPES:
+        return fade, False, effect_slug
+    # Evita falsi positivi quando il titolo/tipo contiene "music" (es. "WITH_MUSIC") ma non c'è uno stadio _with_..._music
+    stem_low = video_path.stem.lower()
+    has_music_stage = bool(re.search(r"_with_[a-z0-9_-]+_music(?:_|$)", stem_low))
+    return fade, has_music_stage, effect_slug
 
 
 def escape_drawtext(text: str) -> str:
@@ -391,7 +397,7 @@ def prepare_runtime_font(
     ext = selected.suffix.lower() if selected.suffix else ".ttf"
     staged = tmp_dir / f"{role_prefix}_{pid}{ext}"
     shutil.copy2(selected, staged)
-    logger.info(f"[{SCRIPT_NAME}] Font '{role_prefix}' preparato: '{selected}' -> '{staged.name}'")
+    logger.info(f"[{SCRIPT_NAME}] Font \'{role_prefix}\' preparato: \'{selected}\' -> \'{staged.name}\'")
     return staged
 
 
@@ -420,8 +426,8 @@ def build_overlay_filter_complex(
     trans_time = min(0.8, max(0.25, duration_sec * 0.2))
     hold_end = max(trans_time, duration_sec - trans_time)
 
-    top_font_opt = f":fontfile='{top_fontfile_escaped}'" if top_fontfile_escaped else ""
-    sub_font_opt = f":fontfile='{sub_fontfile_escaped}'" if sub_fontfile_escaped else ""
+    top_font_opt = f":fontfile=\'{top_fontfile_escaped}\'" if top_fontfile_escaped else ""
+    sub_font_opt = f":fontfile=\'{sub_fontfile_escaped}\'" if sub_fontfile_escaped else ""
 
     if fmt_slug == "REEL":
         target_w, target_h = REEL_WIDTH, REEL_HEIGHT
@@ -489,7 +495,6 @@ def build_overlay_filter_complex(
     else:
         cur_label = base_label
 
-    # Blocco testo ancorato in basso a sinistra sopra margin_y
     text_x = margin_x
     sub_y = max(margin_y, target_h - margin_y - sub_fontsize)
     line_y = max(margin_y, sub_y - line_gap_sub - line_h)
@@ -522,20 +527,20 @@ def build_overlay_filter_complex(
     )
 
     filters.append(
-        f"{cur_label}drawtext=text='{escaped_top}'{top_font_opt}:fontcolor=white:fontsize={top_fontsize}:"
+        f"{cur_label}drawtext=text=\'{escaped_top}\'{top_font_opt}:fontcolor=white:fontsize={top_fontsize}:"
         f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
-        f"x='{top_x_expr}':y='{top_y_expr}':alpha='{top_alpha}':enable='between(t\\,0\\,{duration_sec})'[v_top]"
+        f"x=\'{top_x_expr}\':y=\'{top_y_expr}\':alpha=\'{top_alpha}\':enable=\'between(t\\,0\\,{duration_sec})\'[v_top]"
     )
 
     filters.append(
         f"[v_top]drawbox=x={text_x}:y={line_y}:w={line_w}:h={line_h}:color={ffmpeg_line_col}@0.95:t=fill:"
-        f"enable='between(t\\,0\\,{duration_sec})'[v_line]"
+        f"enable=\'between(t\\,0\\,{duration_sec})\'[v_line]"
     )
 
     filters.append(
-        f"[v_line]drawtext=text='{escaped_sub}'{sub_font_opt}:fontcolor=white:fontsize={sub_fontsize}:"
+        f"[v_line]drawtext=text=\'{escaped_sub}\'{sub_font_opt}:fontcolor=white:fontsize={sub_fontsize}:"
         f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
-        f"x='{sub_x_expr}':y='{sub_y_expr}':alpha='{sub_alpha}':enable='between(t\\,0\\,{duration_sec})'[vout]"
+        f"x=\'{sub_x_expr}\':y=\'{sub_y_expr}\':alpha=\'{sub_alpha}\':enable=\'between(t\\,0\\,{duration_sec})\'[vout]"
     )
 
     return ";".join(filters), "[vout]"
@@ -545,11 +550,11 @@ def gestione_file_esistente(out_file: Path, auto: bool, logger: logging.Logger) 
     if not out_file.is_file() or out_file.stat().st_size == 0:
         return "overwrite"
     size_mb = out_file.stat().st_size / (1024 * 1024)
-    logger.warning(f"[{SCRIPT_NAME}] File già esistente: '{out_file}' ({size_mb:.1f} MB)")
+    logger.warning(f"[{SCRIPT_NAME}] File già esistente: \'{out_file}\' ({size_mb:.1f} MB)")
     if auto:
         logger.info(f"[{SCRIPT_NAME}] Modalità AUTO: file esistente mantenuto, step saltato.")
         return "skip"
-    print(f"\n{YELLOW}[!] ATTENZIONE: File esistente: 'FINAL/{out_file.name}' ({size_mb:.1f} MB){RESET}")
+    print(f"\n{YELLOW}[!] ATTENZIONE: File esistente: \'FINAL/{out_file.name}\' ({size_mb:.1f} MB){RESET}")
     print("   1. Sovrascrivi e rigenera")
     print("   2. Salta (mantieni file esistente)")
     print("   3. Interrompi script")
@@ -578,15 +583,16 @@ def select_input_video(
 ) -> Path | None:
     if is_non_highlights_mode(tipo_raw):
         candidates: list[Path] = []
-        music_final = find_stage_candidates(
-            [final_dir],
-            tipo_slug,
-            fmt_slug,
-            music=True,
-            text=False,
-            logo=False,
-        )
-        candidates.extend(music_final)
+        if tipo_raw.strip().upper() not in NO_MUSIC_TYPES:
+            music_final = find_stage_candidates(
+                [final_dir],
+                tipo_slug,
+                fmt_slug,
+                music=True,
+                text=False,
+                logo=False,
+            )
+            candidates.extend(music_final)
         for cand in (
             out_dir / f"{tipo_slug}_{fmt_slug}_merged_orig.mp4",
             out_dir / f"{tipo_slug}_1080P_merged_orig.mp4",
@@ -669,9 +675,8 @@ def main() -> None:
     subtitle_effect = normalize_text_effect(args.subtitle_effect, DEFAULT_SUBTITLE_EFFECT)
 
     logger.info(
-        f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | top_text='{top_text}' | sottotitolo='{dynamic_text}' | "
-        f"formato='{fmt_slug}' | duration={display_sec}s | line_color='{line_color}' | "
-        f"title_effect='{title_effect}' | subtitle_effect='{subtitle_effect}' | auto={args.auto} | risorse={res}"
+        f"[{SCRIPT_NAME}] Avvio | base_dir=\'{base_dir}\' | top_text=\'{top_text}\' | sottotitolo=\'{dynamic_text}\' | "
+        f"formato=\'{fmt_slug}\' | duration={display_sec}s | line_color=\'{line_color}\' | "
     )
 
     ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=True)
@@ -683,10 +688,10 @@ def main() -> None:
     in_video = select_input_video(dirs["out"], dirs["final"], dirs["tmp"], top_text, tipo_slug, fmt_slug, args.auto)
     if not in_video or not in_video.is_file():
         print(f"{RED}[X] [{SCRIPT_NAME}] Nessun video di input compatibile trovato.{RESET}", file=sys.stderr)
-        logger.error(f"[{SCRIPT_NAME}] Nessun video di input compatibile trovato per tipo='{tipo_slug}', fmt='{fmt_slug}'.")
+        logger.error(f"[{SCRIPT_NAME}] Nessun video di input compatibile trovato per tipo=\'{tipo_slug}\', fmt=\'{fmt_slug}\'.")
         sys.exit(1)
 
-    fade_flag, music_flag, effect_slug = parse_video_flags(in_video)
+    fade_flag, music_flag, effect_slug = parse_video_flags(in_video, tipo_raw=top_text)
     logo_path, raw_title_font, raw_sub_font = find_extra_assets(dirs["extra"])
     has_logo = logo_path is not None
 
@@ -701,20 +706,20 @@ def main() -> None:
     )
     out_file = dirs["final"] / stage_name
     pid = os.getpid()
-    tmp_out_file = dirs["tmp"] / f"{out_file.stem}_{pid}.part.mp4"
+    tmp_out_file = dirs["tmp"] / f"{Path(stage_name).stem}_{pid}.part.mp4"
 
     logger.info(
-        f"[{SCRIPT_NAME}] Input='{in_video}' | fade={fade_flag} | music={music_flag} | effect='{effect_slug}' | "
-        f"logo='{logo_path}' | font_title='{raw_title_font}' | font_sub_title='{raw_sub_font}' | out='{out_file}'"
+        f"[{SCRIPT_NAME}] Input=\'{in_video}\' | fade={fade_flag} | music={music_flag} | effect=\'{effect_slug}\' | "
+        f"logo=\'{logo_path}\' | font_title=\'{raw_title_font}\' | font_sub_title=\'{raw_sub_font}\' | out=\'{out_file}\'"
     )
 
     azione = gestione_file_esistente(out_file, args.auto, logger)
     if azione == "abort":
-        print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
+        print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall\'utente.{RESET}")
         return
     if azione == "skip":
         _emit_progress(100)
-        logger.info(f"[{SCRIPT_NAME}] Completato (SKIP): mantenuto '{out_file}'.")
+        logger.info(f"[{SCRIPT_NAME}] Completato (SKIP): mantenuto \'{out_file}\'.")
         return
 
     runtime_title_font: Path | None = None
@@ -783,8 +788,6 @@ def main() -> None:
 
         logger.info(
             f"[{SCRIPT_NAME}] Avvio FFmpeg (already_norm={already_norm}, total_ms={total_ms}, "
-            f"audio_codec='{vid_meta['audio_codec']}', line_color='{line_color}', "
-            f"title_effect='{title_effect}', subtitle_effect='{subtitle_effect}') | cmd={cmd}"
         )
 
         stderr_lines: list[str] = []
@@ -843,7 +846,7 @@ def main() -> None:
 
         os.replace(tmp_out_file, out_file)
         size_mb = out_file.stat().st_size / (1024 * 1024)
-        logger.info(f"[{SCRIPT_NAME}] Completato con successo: '{out_file}' ({size_mb:.2f} MB)")
+        logger.info(f"[{SCRIPT_NAME}] Completato con successo: \'{out_file}\' ({size_mb:.2f} MB)")
     finally:
         cleanup_temp_paths([tmp_out_file, runtime_title_font, runtime_sub_font], logger)
 

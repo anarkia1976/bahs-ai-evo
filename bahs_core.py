@@ -252,8 +252,8 @@ def detect_gpu_and_encoder(requested_device: str = "auto", logger: logging.Logge
     }
     if logger:
         logger.info(
-            f"[BAHS-CORE][GPU] req='{requested_device}' | cuda_count={cuda_count} | "
-            f"devices={selected_devices} | ff_encoder='{ff_encoder}'"
+            f"[BAHS-CORE][GPU] req=\'{requested_device}\' | cuda_count={cuda_count} | "
+            f"devices={selected_devices} | ff_encoder=\'{ff_encoder}\'"
         )
     return info
 
@@ -287,6 +287,39 @@ def build_effect_slug(transition: str | None = None, flash: bool = False, fade: 
     return tr
 
 
+def clean_stage_stem(stem: str, tipo_slug: str | None = None, fmt_slug: str | None = None) -> str:
+    """Rimuove suffissi di fase ripetuti, marcatori .part/PID e prefissi duplicati per ottenere una base pulita."""
+    s = (stem or "").strip()
+    # Rimuove eventuali suffissi .part o _<pid>.part o _<pid>
+    s = re.sub(r"(?:_\d+)?\.part$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"_\d+$", "", s)
+
+    # Ripulisce catene ripetute di suffissi di stadio (_with_..._music_text_logo) o _merged_orig
+    while True:
+        prev = s
+        s = re.sub(
+            r"(?:_with_[a-zA-Z0-9_-]+)?(?:_merged_orig)?(?:_(?:music|text|logo))+$",
+            "",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(r"_with_[a-zA-Z0-9_-]+$", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"_merged_orig$", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"_+", "_", s).strip("_")
+        if s == prev:
+            break
+
+    if tipo_slug:
+        t_clean = sanitize_slug(tipo_slug)
+        fmt_clean = normalize_format(fmt_slug) if fmt_slug else ""
+        # Se s inizia con <tipo_slug>_<fmt>_... ripete il prefisso, lo accorcia all'occorrenza se è un loop
+        if fmt_clean:
+            dup_prefix = f"{t_clean}_{fmt_clean}_"
+            while s.lower().startswith((dup_prefix + dup_prefix).lower()):
+                s = s[len(dup_prefix):]
+    return s or (sanitize_slug(tipo_slug) if tipo_slug else "INCONTRO")
+
+
 def build_stage_name(
     tipo_slug: str,
     fmt_slug: str,
@@ -296,26 +329,52 @@ def build_stage_name(
     logo: bool = False,
     effect_slug: str | None = None,
 ) -> str:
-    eff = sanitize_slug(effect_slug, fallback="fade").lower() if effect_slug else ("fade" if fade else "nofade")
+    t_slug = sanitize_slug(tipo_slug)
+    f_slug = normalize_format(fmt_slug)
+
+    # Evita che t_slug contenga già il suffisso _1080P o _REEL duplicato in coda
+    t_slug = re.sub(r"_(?:1080P|REEL)$", "", t_slug, flags=re.IGNORECASE).strip("_") or sanitize_slug(tipo_slug)
+
     if not fade:
         eff = "nofade"
-    parts = [tipo_slug, normalize_format(fmt_slug), "with", eff]
-    if music:
-        parts.append("music")
-    if text:
-        parts.append("text")
-    if logo:
-        parts.append("logo")
+    else:
+        raw_eff = clean_stage_stem(effect_slug or "fade")
+        eff = sanitize_slug(raw_eff, fallback="fade").lower()
+        # Rimuove eventuali frammenti di fase accidentalmente inclusi in effect_slug
+        eff = re.sub(r"^(?:with_)?", "", eff)
+        eff = re.sub(r"(?:_(?:music|text|logo|merged_orig|1080p|reel))+$", "", eff, flags=re.IGNORECASE).strip("_")
+        if not eff:
+            eff = "fade"
+
+    parts = [t_slug, f_slug, "with", eff]
+    # Aggiunge i flag in ordine deterministico e senza duplicati
+    for flag_active, flag_name in ((bool(music), "music"), (bool(text), "text"), (bool(logo), "logo")):
+        if flag_active and parts[-1] != flag_name and flag_name not in parts[4:]:
+            parts.append(flag_name)
+
     return "_".join(parts) + ".mp4"
 
 
 def extract_stage_effect(video_path: Path, default_fade: bool = True) -> tuple[bool, str]:
-    stem = video_path.stem
-    m = re.search(r"_with_(.+?)(?:_music)?(?:_text)?(?:_logo)?$", stem, re.IGNORECASE)
+    cleaned_stem = clean_stage_stem(video_path.stem)
+    m = re.search(r"_with_([a-z0-9_-]+)$", cleaned_stem, re.IGNORECASE)
     if m:
         eff = m.group(1).strip().lower()
-        return (eff != "nofade"), eff
+        eff = re.sub(r"(?:_(?:music|text|logo|merged_orig))+$", "", eff).strip("_")
+        if eff:
+            return (eff != "nofade"), eff
     return default_fade, ("fade" if default_fade else "nofade")
+
+
+def _has_duplicated_stage_tokens(name_low: str) -> bool:
+    if ".part" in name_low:
+        return True
+    if name_low.count("_with_") > 1:
+        return True
+    for tok in ("_music", "_text", "_logo", "_merged_orig"):
+        if name_low.count(tok) > 1:
+            return True
+    return False
 
 
 def find_stage_candidates(
@@ -327,7 +386,9 @@ def find_stage_candidates(
     logo: bool = False,
 ) -> list[Path]:
     fmt_norm = normalize_format(fmt_slug)
-    prefix = f"{tipo_slug}_{fmt_norm}_with_"
+    t_clean = re.sub(r"_(?:1080P|REEL)$", "", sanitize_slug(tipo_slug), flags=re.IGNORECASE).strip("_") or sanitize_slug(tipo_slug)
+    prefix = f"{t_clean}_{fmt_norm}_with_"
+
     suffix_parts: list[str] = []
     if music is True:
         suffix_parts.append("music")
@@ -350,6 +411,8 @@ def find_stage_candidates(
         )
         for p in entries:
             name_low = p.name.lower()
+            if _has_duplicated_stage_tokens(name_low):
+                continue
             if not name_low.startswith(prefix.lower()):
                 continue
             if music is None:
@@ -493,12 +556,12 @@ def sync_generic_timestamps(
         return dst_txt
     if not overwrite_generic and has_valid_timestamps(dst_txt):
         if logger:
-            logger.info(f"[BAHS-CORE] Mantenuto file timestamp generico esistente '{dst_txt}'.")
+            logger.info(f"[BAHS-CORE] Mantenuto file timestamp generico esistente \'{dst_txt}\'.")
         return dst_txt
     if src_txt.is_file() and src_txt.stat().st_size > 0:
         shutil.copy2(src_txt, dst_txt)
         if logger:
-            logger.info(f"[BAHS-CORE] Sincronizzato '{src_txt}' -> '{dst_txt}'.")
+            logger.info(f"[BAHS-CORE] Sincronizzato \'{src_txt}\' -> \'{dst_txt}\'.")
     return dst_txt
 
 
@@ -527,4 +590,4 @@ def cleanup_temp_paths(paths: list[Path], logger: logging.Logger | None = None) 
                 shutil.rmtree(p, ignore_errors=True)
         except Exception as exc:
             if logger:
-                logger.warning(f"[BAHS-CORE] Pulizia temporanea fallita per '{p}': {exc}")
+                logger.warning(f"[BAHS-CORE] Pulizia temporanea fallita per \'{p}\': {exc}")
