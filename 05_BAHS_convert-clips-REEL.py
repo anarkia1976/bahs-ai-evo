@@ -379,7 +379,7 @@ def detect_centers_in_clip(
     gap_frames: int,
     fallback_w: int,
     logger: logging.Logger,
-) -> tuple[list[float], dict]:
+) -> tuple[list[float], list, int, int, dict]:
     cap = cv2.VideoCapture(str(clip_path))
     if not cap.isOpened():
         raise RuntimeError(f"Impossibile aprire la clip '{clip_path.name}' con OpenCV.")
@@ -389,6 +389,7 @@ def detect_centers_in_clip(
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
     default_cx = w / 2.0
 
+    frames_cache: list = []
     raw_ball_centers: dict[int, float] = {}
     raw_person_centers: dict[int, float] = {}
 
@@ -397,6 +398,8 @@ def detect_centers_in_clip(
         ok, frame = cap.read()
         if not ok or frame is None:
             break
+
+        frames_cache.append(frame)
 
         predict_kwargs = {
             "source": frame,
@@ -440,7 +443,7 @@ def detect_centers_in_clip(
 
     cap.release()
 
-    actual_frames = max(frame_idx, total_frames, 1)
+    actual_frames = max(len(frames_cache), total_frames, 1)
     detected_frames = sorted(raw_ball_centers.keys())
 
     interpolated: dict[int, float] = dict(raw_ball_centers)
@@ -476,7 +479,7 @@ def detect_centers_in_clip(
         f"[{SCRIPT_NAME}] Tracking '{clip_path.name}' ({w}x{h}, {actual_frames}f): "
         f"palla={stats['ball_detections']}, interp={stats['interpolated_frames']}, persone={stats['person_fallback_frames']}"
     )
-    return centers, stats
+    return centers, frames_cache, w, h, stats
 
 
 def smooth_centers(centers: list[float], alpha: float) -> list[float]:
@@ -494,6 +497,7 @@ def smooth_centers(centers: list[float], alpha: float) -> list[float]:
 def render_reel_clip(
     clip_path: Path,
     tmp_out_file: Path,
+    frames_cache: list,
     centers: list[float],
     frame_w: int,
     frame_h: int,
@@ -504,9 +508,8 @@ def render_reel_clip(
     threads: int,
     logger: logging.Logger,
 ) -> tuple[bool, str]:
-    cap = cv2.VideoCapture(str(clip_path))
-    if not cap.isOpened():
-        return False, f"Impossibile riaprire '{clip_path.name}' per il rendering."
+    if not frames_cache:
+        return False, f"Nessun frame letto in memoria per '{clip_path.name}'."
 
     safe_fps = fps if fps and fps > 1.0 else 30.0
     raw_video_tmp = tmp_out_file.with_name(f"{tmp_out_file.stem}_raw.mp4")
@@ -514,15 +517,10 @@ def render_reel_clip(
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(raw_video_tmp), fourcc, safe_fps, (TARGET_W, TARGET_H))
     if not writer.isOpened():
-        cap.release()
         return False, f"Impossibile inizializzare VideoWriter per '{raw_video_tmp.name}'."
 
     default_cx = frame_w / 2.0
-    idx = 0
-    while True:
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            break
+    for idx, frame in enumerate(frames_cache):
         cx = centers[idx] if idx < len(centers) else (centers[-1] if centers else default_cx)
         x1, y1, cw, ch = compute_crop_box(cx, frame_w, frame_h)
         cropped = frame[y1 : y1 + ch, x1 : x1 + cw]
@@ -531,9 +529,7 @@ def render_reel_clip(
         else:
             resized = cropped
         writer.write(resized)
-        idx += 1
 
-    cap.release()
     writer.release()
 
     if not raw_video_tmp.is_file() or raw_video_tmp.stat().st_size == 0:
@@ -549,7 +545,15 @@ def render_reel_clip(
     if encoder == "h264_nvenc":
         cmd.extend(["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "20", "-pix_fmt", "yuv420p"])
     elif encoder == "h264_amf":
-        cmd.extend(["-c:v", "h264_amf", "-pix_fmt", "yuv420p"])
+        cmd.extend([
+            "-c:v", "h264_amf",
+            "-quality", "quality",
+            "-rc", "cqp",
+            "-qp_i", "18",
+            "-qp_p", "20",
+            "-qp_b", "22",
+            "-pix_fmt", "yuv420p",
+        ])
     else:
         cmd.extend(["-c:v", "libx264", "-crf", "18", "-preset", preset, "-pix_fmt", "yuv420p"])
 
@@ -697,9 +701,10 @@ def main() -> None:
 
     def _process_clip(item: tuple[Path, Path, Path]) -> tuple[str, str]:
         clip_p, out_p, tmp_p = item
+        frames_cache: list = []
         try:
             meta = probe_video_streams(clip_p)
-            centers, _ = detect_centers_in_clip(
+            centers, frames_cache, det_w, det_h, _ = detect_centers_in_clip(
                 clip_path=clip_p,
                 model=model,
                 device_str=gpu_info["primary_device"],
@@ -713,9 +718,10 @@ def main() -> None:
             ok_r, err_r = render_reel_clip(
                 clip_path=clip_p,
                 tmp_out_file=tmp_p,
+                frames_cache=frames_cache,
                 centers=smoothed,
-                frame_w=meta["width"] or 1920,
-                frame_h=meta["height"] or 1080,
+                frame_w=det_w or meta["width"] or 1920,
+                frame_h=det_h or meta["height"] or 1080,
                 fps=meta["fps"],
                 has_audio=meta["has_audio"],
                 encoder=gpu_info["ff_encoder"],
@@ -732,6 +738,8 @@ def main() -> None:
         except Exception as exc:
             cleanup_temp_paths([tmp_p], logger)
             return clip_p.name, str(exc)
+        finally:
+            frames_cache.clear()
 
     errors: list[tuple[str, str]] = []
     _emit_progress(0)

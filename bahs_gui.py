@@ -183,7 +183,6 @@ class BahsGuiApp(BaseWindow):
 
         self.base_dir_var = tk.StringVar(value=str(Path(__file__).resolve().parent))
         self.tipo_var = tk.StringVar(value=DEFAULT_TOP_TEXT)
-        self.tipo_custom_var = tk.StringVar(value=DEFAULT_TOP_TEXT)
         self.sottotitolo_var = tk.StringVar(value=DEFAULT_SUB_TEXT)
         self.formato_var = tk.StringVar(value=DEFAULT_FORMAT)
 
@@ -302,7 +301,6 @@ class BahsGuiApp(BaseWindow):
             "window_geometry": self._last_normal_geometry,
             "window_state": win_state,
             "tipo": self.tipo_var.get(),
-            "tipo_custom": self.tipo_custom_var.get(),
             "sottotitolo": self.sottotitolo_var.get(),
             "formato": self.formato_var.get(),
             "ts_speed": self.ts_speed_var.get(),
@@ -384,9 +382,11 @@ class BahsGuiApp(BaseWindow):
                     str(data.get("window_state", "normal")),
                 )
             if "tipo" in data:
-                self.tipo_var.set(str(data["tipo"]))
-            if "tipo_custom" in data:
-                self.tipo_custom_var.set(str(data["tipo_custom"]))
+                saved_tipo = str(data["tipo"]).strip().upper()
+                if saved_tipo in ("HIGHLIGHTS", "GAMEDAY", "FRIENDLY MATCH"):
+                    self.tipo_var.set(saved_tipo)
+                else:
+                    self.tipo_var.set(DEFAULT_TOP_TEXT)
             if "sottotitolo" in data:
                 self.sottotitolo_var.set(str(data["sottotitolo"]))
             if "formato" in data:
@@ -1097,7 +1097,7 @@ class BahsGuiApp(BaseWindow):
                 compound=LEFT if icon_img else "none",
             )
 
-    def _upload_videos_to_in(self) -> None:
+    def _upload_videos_to_in(self, auto_start_pipeline: bool = False) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
             messagebox.showwarning(
                 "Elaborazione in corso",
@@ -1126,12 +1126,12 @@ class BahsGuiApp(BaseWindow):
         self._set_status_state("in_corso")
         self.worker_thread = threading.Thread(
             target=self._copy_videos_worker,
-            args=(in_dir, files_to_copy),
+            args=(in_dir, files_to_copy, auto_start_pipeline),
             daemon=True,
         )
         self.worker_thread.start()
 
-    def _copy_videos_worker(self, in_dir: Path, files_to_copy: list[Path]) -> None:
+    def _copy_videos_worker(self, in_dir: Path, files_to_copy: list[Path], auto_start_pipeline: bool = False) -> None:
         copied: list[str] = []
         has_error = False
         total_files = len(files_to_copy)
@@ -1153,11 +1153,13 @@ class BahsGuiApp(BaseWindow):
                 self._append_log(f"[IN] Caricati in IN/: {', '.join(copied)}\n")
             next_state = "errore" if has_error else "pronto"
             self._set_status_from_worker(next_state, progress_pct=None)
-            self.after(0, self._on_upload_finished)
+            self.after(0, lambda: self._on_upload_finished(auto_start_pipeline and not has_error and bool(copied)))
 
-    def _on_upload_finished(self) -> None:
+    def _on_upload_finished(self, auto_start_pipeline: bool = False) -> None:
         self.btn_run_all.configure(state=NORMAL)
         self._refresh_in_videos_status()
+        if auto_start_pipeline:
+            self.after(50, self._start_full_pipeline)
 
     def _clear_in_folder(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
@@ -1995,16 +1997,12 @@ class BahsGuiApp(BaseWindow):
         tipo_combo = ttk.Combobox(
             cfg,
             textvariable=self.tipo_var,
-            values=["HIGHLIGHTS", "GAMEDAY", "FRIENDLY MATCH", "CUSTOM"],
+            values=["HIGHLIGHTS", "GAMEDAY", "FRIENDLY MATCH"],
             state="readonly",
-            width=20,
+            width=24,
         )
-        tipo_combo.grid(row=0, column=1, sticky=W, padx=(8, 16), pady=3)
+        tipo_combo.grid(row=0, column=1, columnspan=3, sticky=W, padx=(8, 16), pady=3)
         tipo_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_tipo_changed())
-
-        ttk.Label(cfg, text="Titolo overlay:").grid(row=0, column=2, sticky=W, pady=3)
-        self.custom_entry = ttk.Entry(cfg, textvariable=self.tipo_custom_var, state=DISABLED)
-        self.custom_entry.grid(row=0, column=3, sticky=EW, padx=(8, 0), pady=3)
 
         ttk.Label(cfg, text="Formato Output:").grid(row=1, column=0, sticky=W, pady=3)
         fmt_row = ttk.Frame(cfg)
@@ -2323,14 +2321,6 @@ class BahsGuiApp(BaseWindow):
         tipo = self.tipo_var.get()
         is_highlights = tipo == "HIGHLIGHTS"
 
-        if tipo == "CUSTOM":
-            self.custom_entry.configure(state=NORMAL)
-            if not self.tipo_custom_var.get().strip():
-                self.tipo_custom_var.set(DEFAULT_TOP_TEXT)
-        else:
-            self.tipo_custom_var.set(tipo)
-            self.custom_entry.configure(state=DISABLED)
-
         if is_highlights:
             self.fmt_combo.configure(state="readonly")
             self.fmt_hint_label.configure(text="")
@@ -2340,9 +2330,6 @@ class BahsGuiApp(BaseWindow):
             self.fmt_hint_label.configure(text="(fisso 1080P)")
 
     def _effective_tipo(self) -> str:
-        if self.tipo_var.get() == "CUSTOM":
-            val = self.tipo_custom_var.get().strip()
-            return val if val else DEFAULT_TOP_TEXT
         return self.tipo_var.get().strip() or DEFAULT_TOP_TEXT
 
     def _effective_formato(self) -> str:
@@ -2773,10 +2760,8 @@ class BahsGuiApp(BaseWindow):
                 "Non ci sono file video nella cartella IN/.\nVuoi caricarli ora prima di avviare la pipeline?",
             )
             if load_now:
-                self._upload_videos_to_in()
-                in_videos = self._list_in_videos(base_dir)
-            if not in_videos:
-                return
+                self._upload_videos_to_in(auto_start_pipeline=True)
+            return
 
         plan = self._plan_pipeline(base_dir)
         commands = [(script, self._build_script_cmd(base_dir, script, auto=auto)) for script, auto in plan]
