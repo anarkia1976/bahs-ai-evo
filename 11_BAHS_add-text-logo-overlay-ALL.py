@@ -428,12 +428,12 @@ def build_overlay_filter_complex(
         logo_w = REEL_LOGO_WIDTH
         margin_x = REEL_LOGO_MARGIN_X
         margin_y = REEL_LOGO_MARGIN_Y
-        top_fontsize = 42
-        sub_fontsize = 29
+        top_fontsize = 58
+        sub_fontsize = 42
         line_h = 3
         line_gap_top = 8
         line_gap_sub = 8
-        max_line_w = max(220, target_w - (margin_x * 2) - (logo_w + 14 if has_logo else 0))
+        max_line_w = max(220, target_w - (margin_x * 2) - (logo_w + 24 if has_logo else 0))
         line_w, _, _ = compute_dynamic_line_width(
             top_text=top_text,
             dynamic_text=dynamic_text,
@@ -450,12 +450,12 @@ def build_overlay_filter_complex(
         logo_w = FHD_LOGO_WIDTH
         margin_x = FHD_LOGO_MARGIN_X
         margin_y = FHD_LOGO_MARGIN_Y
-        top_fontsize = 48
-        sub_fontsize = 34
+        top_fontsize = 64
+        sub_fontsize = 58
         line_h = 4
         line_gap_top = 8
         line_gap_sub = 10
-        max_line_w = max(320, target_w - (margin_x * 2) - (logo_w + 18 if has_logo else 0))
+        max_line_w = max(320, target_w - (margin_x * 2) - (logo_w + 28 if has_logo else 0))
         line_w, _, _ = compute_dynamic_line_width(
             top_text=top_text,
             dynamic_text=dynamic_text,
@@ -480,19 +480,20 @@ def build_overlay_filter_complex(
         base_label = "[vbase]"
 
     if has_logo:
-        filters.append(f"[1:v]format=rgba,scale={logo_w}:-1[logo]")
-        filters.append(f"{base_label}[logo]overlay=x={margin_x}:y={margin_y}:format=auto[v_logo]")
-        cur_label = "[v_logo]"
         effective_logo_h = logo_h if logo_h > 0 else logo_w
-        text_x = margin_x
-        top_y = margin_y + effective_logo_h + (14 if fmt_slug == "REEL" else 16)
+        logo_x = max(0, target_w - margin_x - logo_w)
+        logo_y = max(0, target_h - margin_y - effective_logo_h)
+        filters.append(f"[1:v]format=rgba,scale={logo_w}:-1[logo]")
+        filters.append(f"{base_label}[logo]overlay=x={logo_x}:y={logo_y}:format=auto[v_logo]")
+        cur_label = "[v_logo]"
     else:
         cur_label = base_label
-        text_x = margin_x
-        top_y = margin_y
 
-    line_y = top_y + top_fontsize + line_gap_top
-    sub_y = line_y + line_h + line_gap_sub
+    # Blocco testo ancorato in basso a sinistra sopra margin_y
+    text_x = margin_x
+    sub_y = max(margin_y, target_h - margin_y - sub_fontsize)
+    line_y = max(margin_y, sub_y - line_gap_sub - line_h)
+    top_y = max(margin_y, line_y - line_gap_top - top_fontsize)
 
     top_start_x = -line_w if title_eff in ("slide_left", "fade_slide_left") else target_w + 40
     top_start_y = -top_fontsize - 20 if title_eff == "slide_down" else target_h + 20
