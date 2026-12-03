@@ -25,6 +25,11 @@ from bahs_core import (
 SCRIPT_NAME = "02_BAHS_merge-originals-ALL"
 
 
+def _emit_progress(pct: int) -> None:
+    clamped = max(0, min(100, int(pct)))
+    print(f"[PROGRESS] {clamped}%", flush=True)
+
+
 def gestione_file_esistente(out_file: Path, auto: bool, logger: logging.Logger) -> str:
     if not out_file.is_file() or out_file.stat().st_size == 0:
         return "overwrite"
@@ -93,6 +98,7 @@ def main() -> None:
         if not out_file.is_file() and target_check.is_file():
             shutil.copy2(target_check, out_file)
             logger.info(f"[{SCRIPT_NAME}] Copiato file legacy '{target_check}' in '{out_file}'.")
+        _emit_progress(100)
         logger.info(f"[{SCRIPT_NAME}] Completato (SKIP): mantenuto '{out_file}'.")
         return
 
@@ -103,6 +109,7 @@ def main() -> None:
         sys.exit(1)
 
     logger.info(f"[{SCRIPT_NAME}] Trovati {len(videos)} video originali in IN: {[v.name for v in videos]}")
+    _emit_progress(0)
 
     try:
         if len(videos) == 1:
@@ -110,8 +117,10 @@ def main() -> None:
             if single_vid.suffix.lower() == ".mp4":
                 logger.info(f"[{SCRIPT_NAME}] Singolo video MP4 rilevato: copia diretta '{single_vid.name}' -> '{out_file.name}'.")
                 with tqdm(total=100, desc="02 | Copia Originale", unit="%", colour="green", ncols=78) as bar:
+                    _emit_progress(15)
                     shutil.copy2(single_vid, tmp_out_file)
                     bar.update(100)
+                    _emit_progress(100)
             else:
                 ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=False)
                 if not ffmpeg_ok:
@@ -130,8 +139,10 @@ def main() -> None:
                 logger.info(f"[{SCRIPT_NAME}] Singolo video non-MP4: remux diretto '{single_vid.name}' -> cmd={cmd}")
                 with tqdm(total=100, desc="02 | Remux Originale", unit="%", colour="green", ncols=78) as bar:
                     bar.update(25)
+                    _emit_progress(25)
                     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     bar.update(75)
+                    _emit_progress(100)
                 if proc.returncode != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
                     err_msg = proc.stderr.strip() or f"returncode={proc.returncode}"
                     print(f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante il remux con FFmpeg (log: {log_file.name}).{RESET}", file=sys.stderr)
@@ -164,8 +175,10 @@ def main() -> None:
 
             with tqdm(total=100, desc="02 | Unione Originali", unit="%", colour="green", ncols=78) as bar:
                 bar.update(20)
+                _emit_progress(20)
                 proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 bar.update(80)
+                _emit_progress(100)
 
             if proc.returncode != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
                 err_msg = proc.stderr.strip() or f"returncode={proc.returncode}"

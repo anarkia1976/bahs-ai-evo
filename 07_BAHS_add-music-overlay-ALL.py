@@ -33,6 +33,11 @@ ORIGINAL_AUDIO_VOLUME = 0.4
 MUSIC_FADE_OUT_SEC = 1.0
 
 
+def _emit_progress(pct: int) -> None:
+    clamped = max(0, min(100, int(pct)))
+    print(f"[PROGRESS] {clamped}%", flush=True)
+
+
 def is_non_highlights_mode(tipo_raw: str) -> bool:
     return tipo_raw.strip().upper() != "HIGHLIGHTS"
 
@@ -217,6 +222,7 @@ def main() -> None:
     )
 
     if args.tipo.strip().upper() in NO_MUSIC_TYPES:
+        _emit_progress(100)
         logger.info(f"[{SCRIPT_NAME}] Tipo '{args.tipo}' in NO_MUSIC_TYPES: step musica saltato.")
         return
 
@@ -248,6 +254,7 @@ def main() -> None:
         print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
         return
     if azione == "skip":
+        _emit_progress(100)
         logger.info(f"[{SCRIPT_NAME}] Completato (SKIP): mantenuto '{out_file}'.")
         return
 
@@ -303,6 +310,8 @@ def main() -> None:
             t_err.start()
 
         last_ms = 0
+        last_pct = -1
+        _emit_progress(0)
         with tqdm(total=max(1, total_ms), desc="07 | Mix Musica", unit="ms", unit_scale=True, colour="green", ncols=78) as bar:
             if proc.stdout:
                 for raw in iter(proc.stdout.readline, ""):
@@ -313,9 +322,16 @@ def main() -> None:
                         if clamped > last_ms:
                             bar.update(clamped - last_ms)
                             last_ms = clamped
+                            pct = int(round((last_ms / total_ms) * 100.0))
+                            if pct != last_pct:
+                                last_pct = pct
+                                _emit_progress(pct)
                     elif line == "progress=end" and total_ms > 0 and last_ms < total_ms:
                         bar.update(total_ms - last_ms)
                         last_ms = total_ms
+                        if last_pct != 100:
+                            last_pct = 100
+                            _emit_progress(100)
 
         rc = proc.wait()
         t_err.join(timeout=5.0)
@@ -325,6 +341,9 @@ def main() -> None:
             print(f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante il mix audio con FFmpeg (log: {log_file.name}).{RESET}", file=sys.stderr)
             logger.error(f"[{SCRIPT_NAME}] Errore FFmpeg (rc={rc}): {err_msg}")
             sys.exit(1)
+
+        if last_pct != 100:
+            _emit_progress(100)
 
         os.replace(tmp_out_file, out_file)
         size_mb = out_file.stat().st_size / (1024 * 1024)

@@ -73,6 +73,11 @@ DEFAULT_TITLE_EFFECT = "fade"
 DEFAULT_SUBTITLE_EFFECT = "fade_slide_left"
 
 
+def _emit_progress(pct: int) -> None:
+    clamped = max(0, min(100, int(pct)))
+    print(f"[PROGRESS] {clamped}%", flush=True)
+
+
 def normalize_text_effect(raw_effect: str | None, fallback: str) -> str:
     val = (raw_effect or "").strip().lower()
     if val in TEXT_EFFECT_CHOICES:
@@ -318,87 +323,221 @@ def find_generic_font(extra_dir: Path) -> Path | None:
     preferred_font = extra_dir / "font.ttf"
     if preferred_font.is_file() and preferred_font.stat().st_size > 0:
         return preferred_font
-    font_files = sorted([
-        f for f in extra_dir.iterdir()
-        if f.is_file() and f.suffix.lower() in FONT_EXTS and f.stat().st_size > 0
-    ])
-    return font_files[0] if font_files else None
-
-
-def resolve_font_for_role(extra_dir: Path, role_stem: str) -> Path | None:
-    dedicated = find_font_by_stem(extra_dir, role_stem)
-    if dedicated is not None:
-        return dedicated
-    return find_generic_font(extra_dir)
-
-
-def attendi_font_in_cartella_extra(
-    extra_dir: Path,
-    logger: logging.Logger,
-    required: bool = True,
-) -> tuple[Path | None, Path | None]:
-    while True:
-        title_font = resolve_font_for_role(extra_dir, "font_title")
-        sub_font = resolve_font_for_role(extra_dir, "font_sub_title")
-
-        if title_font is not None or sub_font is not None:
-            return title_font or sub_font, sub_font or title_font
-
-        if not required:
-            return None, None
-
-        logger.warning(
-            f"[{SCRIPT_NAME}] Nessun font ('font_title.*', 'font_sub_title.*' o 'font.ttf') trovato in 'EXTRA/'."
-        )
-        print(
-            f"\n{RED}{BOLD}[X] [{SCRIPT_NAME}] Nessun file font trovato nella cartella 'EXTRA/'.{RESET}",
-            file=sys.stderr,
-        )
-        print(
-            f"{YELLOW}[!] Inserisci 'font_title.ttf' / 'font_sub_title.ttf' (oppure 'font.ttf') nella cartella 'EXTRA/' prima di proseguire.{RESET}"
-        )
-        sc = input("\n👉 Premi [INVIO] per riavviare lo script (oppure '0' per uscire): ").strip().lower()
-        if sc in ("0", "q", "quit", "exit"):
-            print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
-            logger.info(f"[{SCRIPT_NAME}] Uscita richiesta dall'utente per mancanza font in EXTRA/.")
-            sys.exit(1)
-
-        script_file = str(Path(__file__).resolve())
-        os.execv(sys.executable, [sys.executable, script_file] + sys.argv[1:])
-
-
-def find_logo(extra_dir: Path) -> Path | None:
-    logos = sorted([
+    font_candidates = sorted([
         p for p in extra_dir.iterdir()
-        if p.is_file() and p.stem.lower() == "logo" and p.suffix.lower() in LOGO_EXTS and p.stat().st_size > 0
+        if p.is_file() and p.suffix.lower() in FONT_EXTS and p.stat().st_size > 0
     ])
-    return logos[0] if logos else None
+    return font_candidates[0] if font_candidates else None
 
 
-def attendi_logo_in_cartella_extra(extra_dir: Path, logger: logging.Logger) -> Path:
-    avvisato_log = False
-    while True:
-        logo_path = find_logo(extra_dir)
-        if logo_path:
-            return logo_path
+def find_extra_assets(extra_dir: Path) -> tuple[Path | None, Path | None, Path | None]:
+    logo_path: Path | None = None
+    if extra_dir.is_dir():
+        preferred_logo = extra_dir / "logo.png"
+        if preferred_logo.is_file() and preferred_logo.stat().st_size > 0:
+            logo_path = preferred_logo
+        else:
+            logo_candidates = sorted([
+                p for p in extra_dir.iterdir()
+                if p.is_file()
+                and p.stem.lower() == "logo"
+                and p.suffix.lower() in LOGO_EXTS
+                and p.stat().st_size > 0
+            ])
+            if not logo_candidates:
+                logo_candidates = sorted([
+                    p for p in extra_dir.iterdir()
+                    if p.is_file() and p.suffix.lower() in LOGO_EXTS and p.stat().st_size > 0
+                ])
+            if logo_candidates:
+                logo_path = logo_candidates[0]
 
-        if not avvisato_log:
-            logger.warning(f"[{SCRIPT_NAME}] Nessun file 'logo.*' trovato in 'EXTRA/' ({', '.join(LOGO_EXTS)}).")
-            avvisato_log = True
+    fallback_font = find_generic_font(extra_dir)
+    font_title_path = find_font_by_stem(extra_dir, "font_title") or fallback_font
+    font_sub_title_path = find_font_by_stem(extra_dir, "font_sub_title") or fallback_font
+    return logo_path, font_title_path, font_sub_title_path
 
-        print(
-            f"\n{RED}{BOLD}[X] [{SCRIPT_NAME}] Nessun file 'logo.*' trovato nella cartella 'EXTRA/' ({', '.join(LOGO_EXTS)}).{RESET}",
-            file=sys.stderr,
+
+def resolve_system_fallback_font() -> Path | None:
+    if os.name == "nt":
+        win_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        for name in ("arialbd.ttf", "arial.ttf", "segoeui.ttf", "calibrib.ttf", "tahoma.ttf"):
+            cand = win_dir / name
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+    else:
+        for cand_str in (
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ):
+            cand = Path(cand_str)
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+    return None
+
+
+def prepare_runtime_font(
+    src_font: Path | None,
+    tmp_dir: Path,
+    role_prefix: str,
+    pid: int,
+    logger: logging.Logger,
+) -> Path | None:
+    selected = src_font if (src_font and src_font.is_file() and src_font.stat().st_size > 0) else resolve_system_fallback_font()
+    if not selected:
+        return None
+    ext = selected.suffix.lower() if selected.suffix else ".ttf"
+    staged = tmp_dir / f"{role_prefix}_{pid}{ext}"
+    shutil.copy2(selected, staged)
+    logger.info(f"[{SCRIPT_NAME}] Font '{role_prefix}' preparato: '{selected}' -> '{staged.name}'")
+    return staged
+
+
+def build_overlay_filter_complex(
+    fmt_slug: str,
+    top_text: str,
+    dynamic_text: str,
+    has_logo: bool,
+    logo_h: int,
+    top_fontfile_escaped: str | None,
+    sub_fontfile_escaped: str | None,
+    already_normalized: bool,
+    duration_sec: float = TEXT_DISPLAY_DURATION_SEC,
+    line_color: str = DEFAULT_LINE_COLOR,
+    top_font_path: Path | None = None,
+    sub_font_path: Path | None = None,
+    title_effect: str = DEFAULT_TITLE_EFFECT,
+    subtitle_effect: str = DEFAULT_SUBTITLE_EFFECT,
+) -> tuple[str, str]:
+    escaped_top = escape_drawtext(top_text.strip())
+    escaped_sub = escape_drawtext(dynamic_text.strip())
+    ffmpeg_line_col = normalize_ffmpeg_color(line_color)
+    title_eff = normalize_text_effect(title_effect, DEFAULT_TITLE_EFFECT)
+    sub_eff = normalize_text_effect(subtitle_effect, DEFAULT_SUBTITLE_EFFECT)
+
+    trans_time = min(0.8, max(0.25, duration_sec * 0.2))
+    hold_end = max(trans_time, duration_sec - trans_time)
+
+    top_font_opt = f":fontfile='{top_fontfile_escaped}'" if top_fontfile_escaped else ""
+    sub_font_opt = f":fontfile='{sub_fontfile_escaped}'" if sub_fontfile_escaped else ""
+
+    if fmt_slug == "REEL":
+        target_w, target_h = REEL_WIDTH, REEL_HEIGHT
+        logo_w = REEL_LOGO_WIDTH
+        margin_x = REEL_LOGO_MARGIN_X
+        margin_y = REEL_LOGO_MARGIN_Y
+        top_fontsize = 42
+        sub_fontsize = 29
+        line_h = 3
+        line_gap_top = 8
+        line_gap_sub = 8
+        max_line_w = max(220, target_w - (margin_x * 2) - (logo_w + 14 if has_logo else 0))
+        line_w, _, _ = compute_dynamic_line_width(
+            top_text=top_text,
+            dynamic_text=dynamic_text,
+            top_font_path=top_font_path,
+            sub_font_path=sub_font_path,
+            top_fontsize=top_fontsize,
+            sub_fontsize=sub_fontsize,
+            min_width=240,
+            max_width=max_line_w,
+            extra_padding=16,
         )
-        print(f"{YELLOW}[!] Inserisci un file 'logo.*' nella cartella 'EXTRA/' prima di proseguire.{RESET}")
-        sc = input("\n👉 Premi [INVIO] per riavviare lo script (oppure '0' per uscire): ").strip().lower()
-        if sc in ("0", "q", "quit", "exit"):
-            print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
-            logger.info(f"[{SCRIPT_NAME}] Uscita richiesta dall'utente per mancanza logo in EXTRA/.")
-            sys.exit(1)
+    else:
+        target_w, target_h = FHD_WIDTH, FHD_HEIGHT
+        logo_w = FHD_LOGO_WIDTH
+        margin_x = FHD_LOGO_MARGIN_X
+        margin_y = FHD_LOGO_MARGIN_Y
+        top_fontsize = 48
+        sub_fontsize = 34
+        line_h = 4
+        line_gap_top = 8
+        line_gap_sub = 10
+        max_line_w = max(320, target_w - (margin_x * 2) - (logo_w + 18 if has_logo else 0))
+        line_w, _, _ = compute_dynamic_line_width(
+            top_text=top_text,
+            dynamic_text=dynamic_text,
+            top_font_path=top_font_path,
+            sub_font_path=sub_font_path,
+            top_fontsize=top_fontsize,
+            sub_fontsize=sub_fontsize,
+            min_width=320,
+            max_width=max_line_w,
+            extra_padding=20,
+        )
 
-        script_file = str(Path(__file__).resolve())
-        os.execv(sys.executable, [sys.executable, script_file] + sys.argv[1:])
+    filters: list[str] = []
+
+    if already_normalized:
+        base_label = "[0:v]"
+    else:
+        filters.append(
+            f"[0:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[vbase]"
+        )
+        base_label = "[vbase]"
+
+    if has_logo:
+        filters.append(f"[1:v]format=rgba,scale={logo_w}:-1[logo]")
+        filters.append(f"{base_label}[logo]overlay=x={margin_x}:y={margin_y}:format=auto[v_logo]")
+        cur_label = "[v_logo]"
+        effective_logo_h = logo_h if logo_h > 0 else logo_w
+        text_x = margin_x
+        top_y = margin_y + effective_logo_h + (14 if fmt_slug == "REEL" else 16)
+    else:
+        cur_label = base_label
+        text_x = margin_x
+        top_y = margin_y
+
+    line_y = top_y + top_fontsize + line_gap_top
+    sub_y = line_y + line_h + line_gap_sub
+
+    top_start_x = -line_w if title_eff in ("slide_left", "fade_slide_left") else target_w + 40
+    top_start_y = -top_fontsize - 20 if title_eff == "slide_down" else target_h + 20
+    top_x_expr, top_y_expr, top_alpha = build_motion_expressions(
+        effect=title_eff,
+        target_x=text_x,
+        target_y=top_y,
+        start_x=top_start_x,
+        start_y=top_start_y,
+        trans_time=trans_time,
+        hold_end=hold_end,
+        duration_sec=duration_sec,
+    )
+
+    sub_start_x = -line_w if sub_eff in ("slide_left", "fade_slide_left") else target_w + 40
+    sub_start_y = -sub_fontsize - 20 if sub_eff == "slide_down" else target_h + 20
+    sub_x_expr, sub_y_expr, sub_alpha = build_motion_expressions(
+        effect=sub_eff,
+        target_x=text_x,
+        target_y=sub_y,
+        start_x=sub_start_x,
+        start_y=sub_start_y,
+        trans_time=trans_time,
+        hold_end=hold_end,
+        duration_sec=duration_sec,
+    )
+
+    filters.append(
+        f"{cur_label}drawtext=text='{escaped_top}'{top_font_opt}:fontcolor=white:fontsize={top_fontsize}:"
+        f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
+        f"x='{top_x_expr}':y='{top_y_expr}':alpha='{top_alpha}':enable='between(t\\,0\\,{duration_sec})'[v_top]"
+    )
+
+    filters.append(
+        f"[v_top]drawbox=x={text_x}:y={line_y}:w={line_w}:h={line_h}:color={ffmpeg_line_col}@0.95:t=fill:"
+        f"enable='between(t\\,0\\,{duration_sec})'[v_line]"
+    )
+
+    filters.append(
+        f"[v_line]drawtext=text='{escaped_sub}'{sub_font_opt}:fontcolor=white:fontsize={sub_fontsize}:"
+        f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
+        f"x='{sub_x_expr}':y='{sub_y_expr}':alpha='{sub_alpha}':enable='between(t\\,0\\,{duration_sec})'[vout]"
+    )
+
+    return ";".join(filters), "[vout]"
 
 
 def gestione_file_esistente(out_file: Path, auto: bool, logger: logging.Logger) -> str:
@@ -436,18 +575,51 @@ def select_input_video(
     fmt_slug: str,
     auto: bool,
 ) -> Path | None:
-    existing = find_stage_candidates(
-        [tmp_dir, final_dir],
-        tipo_slug,
-        fmt_slug,
-        music=None,
-        text=False,
-        logo=False,
-    )
     if is_non_highlights_mode(tipo_raw):
-        merged_orig = out_dir / f"{tipo_slug}_1080P_merged_orig.mp4"
-        if merged_orig.is_file() and merged_orig.resolve() not in {p.resolve() for p in existing}:
-            existing.append(merged_orig)
+        candidates: list[Path] = []
+        music_final = find_stage_candidates(
+            [final_dir],
+            tipo_slug,
+            fmt_slug,
+            music=True,
+            text=False,
+            logo=False,
+        )
+        candidates.extend(music_final)
+        for cand in (
+            out_dir / f"{tipo_slug}_{fmt_slug}_merged_orig.mp4",
+            out_dir / f"{tipo_slug}_1080P_merged_orig.mp4",
+        ):
+            if cand.is_file() and cand not in candidates:
+                candidates.append(cand)
+        if not candidates:
+            return None
+        if len(candidates) == 1 or auto:
+            return candidates[0]
+        print("\n--- SELEZIONE VIDEO SORGENTE ---")
+        for idx, p in enumerate(candidates, start=1):
+            print(f"  {idx}. {p.parent.name}/{p.name}")
+        while True:
+            sc = input(f"👉 Scegli video (1-{len(candidates)}) [INVIO = 1]: ").strip()
+            if sc == "":
+                return candidates[0]
+            if sc.isdigit() and 1 <= int(sc) <= len(candidates):
+                return candidates[int(sc) - 1]
+            print(f"{RED}[!] Scelta non valida.{RESET}")
+
+    existing: list[Path] = []
+    for music_flag in (True, False):
+        found = find_stage_candidates(
+            [final_dir, tmp_dir],
+            tipo_slug,
+            fmt_slug,
+            music=music_flag,
+            text=False,
+            logo=False,
+        )
+        for p in found:
+            if p not in existing:
+                existing.append(p)
 
     if not existing:
         return None
@@ -466,227 +638,10 @@ def select_input_video(
         print(f"{RED}[!] Scelta non valida.{RESET}")
 
 
-def append_audio_output_args(cmd: list[str], vid_info: dict) -> None:
-    if not vid_info["has_audio"]:
-        return
-    if vid_info["audio_codec"] == "aac":
-        cmd.extend(["-map", "0:a?", "-c:a", "copy"])
-    else:
-        cmd.extend(["-map", "0:a?", "-c:a", "aac", "-b:a", "192k"])
-
-
-def _font_clause_for(font_file: Path | None) -> str:
-    if font_file and font_file.is_file():
-        return f"fontfile='{escape_drawtext_fontfile(font_file)}':"
-    return ""
-
-
-def _slide_start_x(effect: str, base_x: int, frame_w: int, text_w: int, default_left_x: int) -> int:
-    eff = normalize_text_effect(effect, "fade")
-    if eff == "slide_right":
-        return frame_w + max(80, text_w + 60)
-    if eff in ("slide_left", "fade_slide_left"):
-        return min(default_left_x, -(max(200, text_w + 80)))
-    return base_x
-
-
-def _slide_start_y(effect: str, base_y: int, frame_h: int, font_size: int) -> int:
-    eff = normalize_text_effect(effect, "fade")
-    if eff in ("slide_up", "fade_slide_up"):
-        return frame_h + max(80, font_size * 2)
-    if eff == "slide_down":
-        return -(max(120, font_size * 2))
-    return base_y
-
-
-def build_combined_cmd(
-    fmt_slug: str,
-    in_video: Path,
-    logo_path: Path,
-    tmp_out_file: Path,
-    tmp_title_font: Path | None,
-    tmp_subtitle_font: Path | None,
-    top_text: str,
-    dynamic_text: str,
-    line_color_hex: str,
-    title_effect: str,
-    subtitle_effect: str,
-    duration_sec: float,
-    vid_info: dict,
-    res: dict,
-    logger: logging.Logger,
-) -> list[str]:
-    title_font_clause = _font_clause_for(tmp_title_font)
-    subtitle_font_clause = _font_clause_for(tmp_subtitle_font)
-    ffmpeg_line_color = normalize_ffmpeg_color(line_color_hex)
-    eff_title = normalize_text_effect(title_effect, DEFAULT_TITLE_EFFECT)
-    eff_sub = normalize_text_effect(subtitle_effect, DEFAULT_SUBTITLE_EFFECT)
-
-    safe_top_text = escape_drawtext(top_text)
-    safe_dynamic_text = escape_drawtext(dynamic_text)
-
-    trans_time = min(1.5 if fmt_slug == "1080P" else 1.2, duration_sec / 3.0)
-    hold_end = max(trans_time, duration_sec - trans_time)
-
-    if fmt_slug == "REEL":
-        tw, th = REEL_WIDTH, REEL_HEIGHT
-        lw = REEL_LOGO_WIDTH if REEL_LOGO_WIDTH % 2 == 0 else REEL_LOGO_WIDTH + 1
-        mx, my = REEL_LOGO_MARGIN_X, REEL_LOGO_MARGIN_Y
-        base_x = 48
-        line_height = 5
-        line_y = 1380
-        base_y = line_y - 70
-        dynamic_y = line_y + 22
-        top_fontsize = 58
-        sub_fontsize = 42
-        max_line_w = REEL_WIDTH - (base_x * 2)
-        line_width, top_w_px, sub_w_px = compute_dynamic_line_width(
-            top_text=top_text,
-            dynamic_text=dynamic_text,
-            top_font_path=tmp_title_font,
-            sub_font_path=tmp_subtitle_font,
-            top_fontsize=top_fontsize,
-            sub_fontsize=sub_fontsize,
-            min_width=220,
-            max_width=max_line_w,
-            extra_padding=28,
-        )
-        default_left_x = -1120
-        border_color = "black@0.85"
-        pad_extra = ":color=black,setsar=1"
-        extra_mux_args = ["-movflags", "+faststart"]
-    else:
-        tw, th = FHD_WIDTH, FHD_HEIGHT
-        lw = FHD_LOGO_WIDTH if FHD_LOGO_WIDTH % 2 == 0 else FHD_LOGO_WIDTH + 1
-        mx, my = FHD_LOGO_MARGIN_X, FHD_LOGO_MARGIN_Y
-        logo_scaled_h = get_scaled_logo_height(logo_path, lw)
-        logo_top_y = FHD_HEIGHT - FHD_LOGO_MARGIN_Y - logo_scaled_h
-        logo_center_y = int(round(logo_top_y + (logo_scaled_h / 2.0)))
-        base_x = 60
-        line_height = 4
-        line_y = logo_center_y - (line_height // 2)
-        base_y = line_y - 72
-        dynamic_y = line_y + 24
-        top_fontsize = 64
-        sub_fontsize = 58
-        max_line_w = FHD_WIDTH - base_x - (lw + mx + 40)
-        line_width, top_w_px, sub_w_px = compute_dynamic_line_width(
-            top_text=top_text,
-            dynamic_text=dynamic_text,
-            top_font_path=tmp_title_font,
-            sub_font_path=tmp_subtitle_font,
-            top_fontsize=top_fontsize,
-            sub_fontsize=sub_fontsize,
-            min_width=260,
-            max_width=max_line_w,
-            extra_padding=36,
-        )
-        default_left_x = -1600
-        border_color = "black"
-        pad_extra = ""
-        extra_mux_args = []
-
-    target_x = base_x
-    skip_scale = is_video_already_normalized(vid_info, tw, th)
-
-    top_start_x = _slide_start_x(eff_title, base_x, tw, top_w_px, default_left_x)
-    top_start_y = _slide_start_y(eff_title, base_y, th, top_fontsize)
-    top_x_expr, top_y_expr, top_alpha_expr = build_motion_expressions(
-        effect=eff_title,
-        target_x=target_x,
-        target_y=base_y,
-        start_x=top_start_x,
-        start_y=top_start_y,
-        trans_time=trans_time,
-        hold_end=hold_end,
-        duration_sec=duration_sec,
-    )
-
-    sub_start_x = _slide_start_x(eff_sub, base_x, tw, sub_w_px, default_left_x)
-    sub_start_y = _slide_start_y(eff_sub, dynamic_y, th, sub_fontsize)
-    sub_x_expr, sub_y_expr, sub_alpha_expr = build_motion_expressions(
-        effect=eff_sub,
-        target_x=target_x,
-        target_y=dynamic_y,
-        start_x=sub_start_x,
-        start_y=sub_start_y,
-        trans_time=trans_time,
-        hold_end=hold_end,
-        duration_sec=duration_sec,
-    )
-
-    logger.info(
-        f"[{SCRIPT_NAME}] Singolo passaggio {fmt_slug} | skip_scale={skip_scale} | "
-        f"title_font='{tmp_title_font.name if tmp_title_font else 'default'}' ({eff_title}) | "
-        f"sub_font='{tmp_subtitle_font.name if tmp_subtitle_font else 'default'}' ({eff_sub}) | "
-        f"top_w={top_w_px}px, sub_w={sub_w_px}px, line_width={line_width}px, line_color={ffmpeg_line_color} | "
-        f"line_y={line_y}, base_y={base_y}, dynamic_y={dynamic_y} | "
-        f"logo_size={lw}px, margin=({mx},{my}) | audio_codec='{vid_info['audio_codec']}' | end_sec={duration_sec}"
-    )
-
-    if skip_scale:
-        norm_stage = "[0:v]null[v_norm];"
-    else:
-        norm_stage = (
-            f"[0:v]scale={tw}:{th}:force_original_aspect_ratio=decrease,"
-            f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2{pad_extra},format=yuv420p[v_norm];"
-        )
-
-    filter_complex = (
-        f"{norm_stage}"
-        f"[v_norm]drawtext={title_font_clause}text='{safe_top_text}':"
-        f"fontcolor=white:fontsize={top_fontsize}:borderw=3:bordercolor={border_color}:"
-        f"x='{top_x_expr}':y='{top_y_expr}':alpha='{top_alpha_expr}':"
-        f"enable='between(t,0,{duration_sec})'[txt_top];"
-        f"[txt_top]drawbox=x={base_x}:y={line_y}:w={line_width}:h={line_height}:color={ffmpeg_line_color}:t=fill:"
-        f"enable='between(t,0,{duration_sec})'[line_sep];"
-        f"[line_sep]drawtext={subtitle_font_clause}text='{safe_dynamic_text}':"
-        f"fontcolor=white:fontsize={sub_fontsize}:borderw=3:bordercolor={border_color}:"
-        f"x='{sub_x_expr}':y='{sub_y_expr}':alpha='{sub_alpha_expr}':"
-        f"enable='between(t,0,{duration_sec})'[v_text];"
-        f"[1:v]scale={lw}:-2:flags=lanczos,format=rgba,colorchannelmixer=aa=0.75[logo_s];"
-        f"[v_text][logo_s]overlay=x=W-w-{mx}:y=H-h-{my}:format=auto:shortest=1[v_final]"
-    )
-
-    cmd = [
-        "ffmpeg",
-        "-loglevel", "error",
-        "-i", str(in_video),
-        "-loop", "1",
-        "-i", str(logo_path),
-        "-filter_complex", filter_complex,
-        "-map", "[v_final]",
-    ]
-    append_audio_output_args(cmd, vid_info)
-    cmd.extend([
-        "-c:v", "libx264",
-        "-preset", res["preset"],
-        "-crf", "18",
-        "-pix_fmt", "yuv420p",
-        *extra_mux_args,
-        "-threads", str(res["threads"]),
-        "-progress", "pipe:1",
-        "-nostats",
-        "-y",
-        str(tmp_out_file),
-    ])
-    return cmd
-
-
-def _copy_font_to_tmp(src_font: Path | None, tmp_dir: Path, prefix: str, pid: int, logger: logging.Logger) -> Path | None:
-    if not src_font or not src_font.is_file():
-        return None
-    ext = src_font.suffix.lower() if src_font.suffix.lower() in FONT_EXTS else ".ttf"
-    tmp_path = tmp_dir / f"{prefix}_{pid}{ext}"
-    shutil.copy2(src_font, tmp_path)
-    logger.info(f"[{SCRIPT_NAME}] Copiato '{src_font.name}' in TMP come '{tmp_path.name}'.")
-    return tmp_path
-
-
 def main() -> None:
     enable_ansi_console()
 
-    parser = argparse.ArgumentParser(description=f"{SCRIPT_NAME} - Sovraimpressione testo e logo in singolo passaggio")
+    parser = argparse.ArgumentParser(description=f"{SCRIPT_NAME} - Overlay dinamico testo e logo su 1080P/REEL")
     parser.add_argument("--base-dir", default=".")
     parser.add_argument("--tipo", default=DEFAULT_TOP_TEXT)
     parser.add_argument("--sottotitolo", default=DEFAULT_SUB_TEXT)
@@ -703,15 +658,19 @@ def main() -> None:
     logger, log_file = setup_step_logger(dirs["log"], SCRIPT_NAME)
     res = compute_system_resources()
 
+    top_text = (args.tipo or DEFAULT_TOP_TEXT).strip() or DEFAULT_TOP_TEXT
+    dynamic_text = (args.sottotitolo or DEFAULT_SUB_TEXT).strip() or DEFAULT_SUB_TEXT
+    tipo_slug = sanitize_slug(top_text)
     fmt_slug = normalize_format(args.formato)
-    tipo_slug = sanitize_slug(args.tipo)
-    pid = os.getpid()
+    display_sec = max(1.0, float(args.duration))
+    line_color = args.line_color or DEFAULT_LINE_COLOR
+    title_effect = normalize_text_effect(args.title_effect, DEFAULT_TITLE_EFFECT)
+    subtitle_effect = normalize_text_effect(args.subtitle_effect, DEFAULT_SUBTITLE_EFFECT)
 
     logger.info(
-        f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | "
-        f"sottotitolo='{args.sottotitolo}' | formato='{fmt_slug}' | duration={args.duration} | "
-        f"line_color='{args.line_color}' | title_effect='{args.title_effect}' | "
-        f"subtitle_effect='{args.subtitle_effect}' | auto={args.auto} | risorse={res}"
+        f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | top_text='{top_text}' | sottotitolo='{dynamic_text}' | "
+        f"formato='{fmt_slug}' | duration={display_sec}s | line_color='{line_color}' | "
+        f"title_effect='{title_effect}' | subtitle_effect='{subtitle_effect}' | auto={args.auto} | risorse={res}"
     )
 
     ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=True)
@@ -720,37 +679,32 @@ def main() -> None:
         logger.error(f"[{SCRIPT_NAME}] FFmpeg o FFprobe non trovati nel PATH.")
         sys.exit(1)
 
-    title_font_path, subtitle_font_path = attendi_font_in_cartella_extra(
-        dirs["extra"], logger, required=(fmt_slug == "1080P")
-    )
-    logo_path = attendi_logo_in_cartella_extra(dirs["extra"], logger)
-    logger.info(
-        f"[{SCRIPT_NAME}] Font titolo='{title_font_path or 'default'}' | "
-        f"Font sottotitolo='{subtitle_font_path or 'default'}' | Logo='{logo_path}'"
-    )
-
-    in_video = select_input_video(dirs["out"], dirs["final"], dirs["tmp"], args.tipo, tipo_slug, fmt_slug, args.auto)
+    in_video = select_input_video(dirs["out"], dirs["final"], dirs["tmp"], top_text, tipo_slug, fmt_slug, args.auto)
     if not in_video or not in_video.is_file():
-        print(f"{RED}[X] [{SCRIPT_NAME}] Nessun video {fmt_slug} di input trovato in 'FINAL/', 'TMP/' o 'OUT/'.{RESET}", file=sys.stderr)
-        logger.error(f"[{SCRIPT_NAME}] Nessun video {fmt_slug} di input trovato.")
+        print(f"{RED}[X] [{SCRIPT_NAME}] Nessun video di input compatibile trovato.{RESET}", file=sys.stderr)
+        logger.error(f"[{SCRIPT_NAME}] Nessun video di input compatibile trovato per tipo='{tipo_slug}', fmt='{fmt_slug}'.")
         sys.exit(1)
 
-    fade_flag, has_music_flag, effect_slug = parse_video_flags(in_video)
+    fade_flag, music_flag, effect_slug = parse_video_flags(in_video)
+    logo_path, raw_title_font, raw_sub_font = find_extra_assets(dirs["extra"])
+    has_logo = logo_path is not None
+
     stage_name = build_stage_name(
         tipo_slug,
         fmt_slug,
         fade=fade_flag,
-        music=has_music_flag,
+        music=music_flag,
         text=True,
-        logo=True,
+        logo=has_logo,
         effect_slug=effect_slug,
     )
     out_file = dirs["final"] / stage_name
-    tmp_out_file = dirs["tmp"] / f"{Path(stage_name).stem}_{pid}.part.mp4"
+    pid = os.getpid()
+    tmp_out_file = dirs["tmp"] / f"{out_file.stem}_{pid}.part.mp4"
 
     logger.info(
-        f"[{SCRIPT_NAME}] Video input='{in_video}' | fade={fade_flag} | effect='{effect_slug}' | "
-        f"music={has_music_flag} | out_file='{out_file}'"
+        f"[{SCRIPT_NAME}] Input='{in_video}' | fade={fade_flag} | music={music_flag} | effect='{effect_slug}' | "
+        f"logo='{logo_path}' | font_title='{raw_title_font}' | font_sub_title='{raw_sub_font}' | out='{out_file}'"
     )
 
     azione = gestione_file_esistente(out_file, args.auto, logger)
@@ -758,68 +712,102 @@ def main() -> None:
         print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
         return
     if azione == "skip":
+        _emit_progress(100)
         logger.info(f"[{SCRIPT_NAME}] Completato (SKIP): mantenuto '{out_file}'.")
         return
 
-    top_text = args.tipo.strip() or DEFAULT_TOP_TEXT
-    dynamic_text = args.sottotitolo.strip() or DEFAULT_SUB_TEXT
-
-    if not args.auto and fmt_slug == "REEL":
-        raw_top = input(f"🔝 Prima riga overlay [INVIO = {top_text}]: ").strip()
-        if raw_top:
-            top_text = raw_top
-        raw_sub = input(f"📝 Seconda riga overlay [INVIO = {dynamic_text}]: ").strip()
-        if raw_sub:
-            dynamic_text = raw_sub
-
-    tmp_title_font = _copy_font_to_tmp(title_font_path, dirs["tmp"], "font_title", pid, logger)
-    tmp_subtitle_font = _copy_font_to_tmp(subtitle_font_path, dirs["tmp"], "font_sub_title", pid, logger)
-
-    vid_info = probe_media_dimensions(in_video, is_video=True)
-    total_ms = vid_info["duration_ms"]
-    overlay_end_sec = float(args.duration) if args.duration and args.duration > 0 else TEXT_DISPLAY_DURATION_SEC
-
-    cmd = build_combined_cmd(
-        fmt_slug=fmt_slug,
-        in_video=in_video,
-        logo_path=logo_path,
-        tmp_out_file=tmp_out_file,
-        tmp_title_font=tmp_title_font,
-        tmp_subtitle_font=tmp_subtitle_font,
-        top_text=top_text,
-        dynamic_text=dynamic_text,
-        line_color_hex=args.line_color,
-        title_effect=args.title_effect,
-        subtitle_effect=args.subtitle_effect,
-        duration_sec=overlay_end_sec,
-        vid_info=vid_info,
-        res=res,
-        logger=logger,
-    )
-    bar_col = "cyan" if fmt_slug == "REEL" else "green"
-    logger.info(f"[{SCRIPT_NAME}] Esecuzione FFmpeg singolo passaggio (durata_video_ms={total_ms}): {cmd}")
-
-    stderr_lines: list[str] = []
-
-    def _drain(pipe):
-        try:
-            for l in iter(pipe.readline, ""):
-                if l:
-                    stderr_lines.append(l.rstrip())
-        finally:
-            try:
-                pipe.close()
-            except Exception:
-                pass
-
+    runtime_title_font: Path | None = None
+    runtime_sub_font: Path | None = None
     try:
+        runtime_title_font = prepare_runtime_font(raw_title_font, dirs["tmp"], "font_title", pid, logger)
+        runtime_sub_font = prepare_runtime_font(raw_sub_font, dirs["tmp"], "font_sub_title", pid, logger)
+        top_font_escaped = escape_drawtext_fontfile(runtime_title_font) if runtime_title_font else None
+        sub_font_escaped = escape_drawtext_fontfile(runtime_sub_font) if runtime_sub_font else None
+
+        target_w, target_h = (REEL_WIDTH, REEL_HEIGHT) if fmt_slug == "REEL" else (FHD_WIDTH, FHD_HEIGHT)
+        logo_target_w = REEL_LOGO_WIDTH if fmt_slug == "REEL" else FHD_LOGO_WIDTH
+
+        vid_meta = probe_media_dimensions(in_video, is_video=True)
+        total_ms = vid_meta["duration_ms"]
+        already_norm = is_video_already_normalized(vid_meta, target_w, target_h)
+        logo_h = get_scaled_logo_height(logo_path, logo_target_w) if logo_path else 0
+
+        filter_complex, v_out_label = build_overlay_filter_complex(
+            fmt_slug=fmt_slug,
+            top_text=top_text,
+            dynamic_text=dynamic_text,
+            has_logo=has_logo,
+            logo_h=logo_h,
+            top_fontfile_escaped=top_font_escaped,
+            sub_fontfile_escaped=sub_font_escaped,
+            already_normalized=already_norm,
+            duration_sec=display_sec,
+            line_color=line_color,
+            top_font_path=runtime_title_font,
+            sub_font_path=runtime_sub_font,
+            title_effect=title_effect,
+            subtitle_effect=subtitle_effect,
+        )
+
+        cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(in_video)]
+        if logo_path:
+            cmd.extend(["-i", str(logo_path)])
+
+        cmd.extend([
+            "-filter_complex", filter_complex,
+            "-map", v_out_label,
+        ])
+
+        if vid_meta["has_audio"]:
+            cmd.extend(["-map", "0:a:0"])
+            if vid_meta["audio_codec"] == "aac":
+                cmd.extend(["-c:a", "copy"])
+            else:
+                cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+        else:
+            cmd.append("-an")
+
+        cmd.extend([
+            "-c:v", "libx264",
+            "-crf", "18",
+            "-preset", res["preset"],
+            "-pix_fmt", "yuv420p",
+            "-threads", str(res["threads"]),
+            "-movflags", "+faststart",
+            "-progress", "pipe:1",
+            "-nostats",
+            "-y",
+            str(tmp_out_file),
+        ])
+
+        logger.info(
+            f"[{SCRIPT_NAME}] Avvio FFmpeg (already_norm={already_norm}, total_ms={total_ms}, "
+            f"audio_codec='{vid_meta['audio_codec']}', line_color='{line_color}', "
+            f"title_effect='{title_effect}', subtitle_effect='{subtitle_effect}') | cmd={cmd}"
+        )
+
+        stderr_lines: list[str] = []
+
+        def _drain(pipe):
+            try:
+                for l in iter(pipe.readline, ""):
+                    if l:
+                        stderr_lines.append(l.rstrip())
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
         t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
         if proc.stderr:
             t_err.start()
 
         last_ms = 0
-        with tqdm(total=max(1, total_ms), desc=f"11 | Testo+Logo {fmt_slug}", unit="ms", unit_scale=True, colour=bar_col, ncols=78) as bar:
+        last_pct = -1
+        _emit_progress(0)
+        with tqdm(total=max(1, total_ms), desc=f"11 | Overlay {fmt_slug}", unit="ms", unit_scale=True, colour="cyan", ncols=78) as bar:
             if proc.stdout:
                 for raw in iter(proc.stdout.readline, ""):
                     line = raw.strip()
@@ -829,27 +817,34 @@ def main() -> None:
                         if clamped > last_ms:
                             bar.update(clamped - last_ms)
                             last_ms = clamped
+                            pct = int(round((last_ms / total_ms) * 100.0))
+                            if pct != last_pct:
+                                last_pct = pct
+                                _emit_progress(pct)
                     elif line == "progress=end" and total_ms > 0 and last_ms < total_ms:
                         bar.update(total_ms - last_ms)
                         last_ms = total_ms
+                        if last_pct != 100:
+                            last_pct = 100
+                            _emit_progress(100)
 
         rc = proc.wait()
         t_err.join(timeout=5.0)
 
         if rc != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
             err_msg = " ".join(stderr_lines[-8:]) or f"returncode={rc}"
-            print(f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante overlay testo+logo ({fmt_slug}) con FFmpeg (log: {log_file.name}).{RESET}", file=sys.stderr)
+            print(f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante overlay con FFmpeg (log: {log_file.name}).{RESET}", file=sys.stderr)
             logger.error(f"[{SCRIPT_NAME}] Errore FFmpeg (rc={rc}): {err_msg}")
             sys.exit(1)
+
+        if last_pct != 100:
+            _emit_progress(100)
 
         os.replace(tmp_out_file, out_file)
         size_mb = out_file.stat().st_size / (1024 * 1024)
         logger.info(f"[{SCRIPT_NAME}] Completato con successo: '{out_file}' ({size_mb:.2f} MB)")
     finally:
-        cleanup_temp_paths(
-            [p for p in (tmp_title_font, tmp_subtitle_font, tmp_out_file) if p is not None],
-            logger,
-        )
+        cleanup_temp_paths([tmp_out_file, runtime_title_font, runtime_sub_font], logger)
 
 
 if __name__ == "__main__":

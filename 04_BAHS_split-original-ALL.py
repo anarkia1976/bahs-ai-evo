@@ -32,6 +32,11 @@ DEFAULT_BUFFER_BEFORE = 3.0
 DEFAULT_BUFFER_AFTER = 3.0
 
 
+def _emit_progress(pct: int) -> None:
+    clamped = max(0, min(100, int(pct)))
+    print(f"[PROGRESS] {clamped}%", flush=True)
+
+
 def get_video_duration(video_path: Path) -> float | None:
     cmd = [
         "ffprobe", "-v", "error",
@@ -174,9 +179,12 @@ def esegui_taglio_parallelo(
     errors_list: list[str] = []
     bar_lock = threading.Lock()
     workers = res["norm_workers"]
+    total_clips = len(basket_times)
+    last_pct = -1
 
     sys.stdout.flush()
     sys.stderr.flush()
+    _emit_progress(0)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {}
@@ -197,7 +205,7 @@ def esegui_taglio_parallelo(
             futures[fut] = out_clip.name
 
         with tqdm(
-            total=len(basket_times),
+            total=total_clips,
             desc="04 | Taglio Clip",
             unit="clip",
             colour="blue",
@@ -214,6 +222,10 @@ def esegui_taglio_parallelo(
                         errors_list.append(err_msg)
                     bar.set_postfix({"ok": ok_cnt, "err": err_cnt})
                     bar.update(1)
+                    pct = int(round((bar.n / max(1, total_clips)) * 100.0))
+                    if pct != last_pct:
+                        last_pct = pct
+                        _emit_progress(pct)
 
     sys.stdout.flush()
     return ok_cnt, err_cnt, errors_list
@@ -259,6 +271,7 @@ def main() -> None:
         logger.warning(f"[{SCRIPT_NAME}] Trovate {len(existing_clips)} clip {clip_fmt_slug} già esistenti in OUT.")
         if args.auto:
             logger.info(f"[{SCRIPT_NAME}] Modalità AUTO: clip {clip_fmt_slug} esistenti mantenute, step saltato.")
+            _emit_progress(100)
             return
         print(f"\n{YELLOW}[!] ATTENZIONE: Trovate {len(existing_clips)} clip {clip_fmt_slug} già presenti in 'OUT/'.{RESET}", flush=True)
         print("   1. Sovrascrivi e rigenera tutte le clip")
@@ -268,6 +281,7 @@ def main() -> None:
             sc = input("👉 Scelta [INVIO = 2 Salta]: ").strip()
             if sc in ("", "2"):
                 logger.info(f"[{SCRIPT_NAME}] Scelta utente: mantieni {len(existing_clips)} clip esistenti.")
+                _emit_progress(100)
                 return
             if sc == "1":
                 logger.info(f"[{SCRIPT_NAME}] Scelta utente: rigenerazione clip (rimozione {len(existing_clips)} clip precedenti).")

@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import math
@@ -54,6 +55,9 @@ ICON_STYLE_CHOICES = ["Lineare", "Pieno", "Basket"]
 
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 MUSIC_EXTS = {".mp3", ".wav", ".aac", ".m4a", ".ogg", ".flac"}
+
+PROGRESS_RE = re.compile(r"^\[PROGRESS\]\s*(\d{1,3})%\s*$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 LINE_COLOR_CHOICES: dict[str, str] = {
     "Verde Neon (#00FF66)": "#00FF66",
@@ -161,6 +165,7 @@ def _apply_icon_style_color(base_color: str, style_name: str) -> str:
         return _blend_hex(base_color, "#f97316", 0.55)
     return base_color
 
+
 class BahsGuiApp(BaseWindow):
     def __init__(self) -> None:
         if HAS_TTKB:
@@ -201,7 +206,7 @@ class BahsGuiApp(BaseWindow):
 
         self.gui_log_file: Path | None = None
         self.log_queue: queue.Queue[str] = queue.Queue()
-        self.status_queue: queue.Queue[tuple[str, int | None, int | None]] = queue.Queue()
+        self.status_queue: queue.Queue[tuple[str, int | None, int | None, int | None]] = queue.Queue()
         self.current_proc: subprocess.Popen | None = None
         self.audio_proc: subprocess.Popen | None = None
         self.btn_play_music = None
@@ -211,6 +216,7 @@ class BahsGuiApp(BaseWindow):
         self.status_state = "pronto"
         self.status_current_step: int | None = None
         self.status_total_steps: int | None = None
+        self.status_progress_pct: int | None = None
         self._pulse_phase = 0.0
         self._blink_after_id: str | None = None
 
@@ -853,25 +859,35 @@ class BahsGuiApp(BaseWindow):
         state: str,
         current_step: int | None = None,
         total_steps: int | None = None,
+        progress_pct: int | None = None,
     ) -> str:
         base_label = STATUS_STYLES.get(state, STATUS_STYLES["pronto"])["label"]
         if current_step is not None and total_steps is not None and total_steps > 0:
-            return f"{base_label} · Step {current_step}/{total_steps}"
-        if total_steps is not None and total_steps > 0:
-            return f"{base_label} · {total_steps} step"
-        return base_label
+            text = f"{base_label} - Step {current_step}/{total_steps}"
+        elif total_steps is not None and total_steps > 0:
+            text = f"{base_label} - {total_steps} step"
+        else:
+            text = base_label
+
+        if progress_pct is not None:
+            text = f"{text} ({progress_pct}%)"
+        return text
 
     def _set_status_state(
         self,
         state: str,
         current_step: int | None = None,
         total_steps: int | None = None,
+        progress_pct: int | None = None,
     ) -> None:
         if state not in STATUS_STYLES:
             state = "pronto"
         self.status_state = state
         self.status_current_step = current_step
         self.status_total_steps = total_steps
+        self.status_progress_pct = (
+            max(0, min(100, int(progress_pct))) if progress_pct is not None else None
+        )
         self._pulse_phase = 0.0
 
         if self._blink_after_id is not None:
@@ -884,7 +900,13 @@ class BahsGuiApp(BaseWindow):
         info = STATUS_STYLES[state]
         if hasattr(self, "status_text_lbl"):
             self.status_text_lbl.configure(
-                text=self._format_status_label(state, current_step, total_steps)
+                text=self._format_status_label(
+                    state,
+                    current_step,
+                    total_steps,
+                    self.status_progress_pct,
+                ),
+                fg="#ffffff",
             )
 
         self._redraw_status_circle(intensity=1.0)
@@ -1112,12 +1134,17 @@ class BahsGuiApp(BaseWindow):
     def _copy_videos_worker(self, in_dir: Path, files_to_copy: list[Path]) -> None:
         copied: list[str] = []
         has_error = False
+        total_files = len(files_to_copy)
         try:
-            for src in files_to_copy:
+            for idx, src in enumerate(files_to_copy, start=1):
+                pct = int(round(((idx - 1) / max(1, total_files)) * 100.0))
+                self._set_status_from_worker("in_corso", progress_pct=pct)
                 dest = in_dir / src.name
-                self._append_log(f"[IN] Copia in corso: {src.name}...\n")
+                self._append_log(f"[IN] Copia in corso ({idx}/{total_files}): {src.name}...\n")
                 shutil.copy2(str(src), str(dest))
                 copied.append(dest.name)
+                done_pct = int(round((idx / max(1, total_files)) * 100.0))
+                self._set_status_from_worker("in_corso", progress_pct=done_pct)
         except Exception as exc:
             has_error = True
             self._append_log(f"[IN][ERRORE] Copia video fallita: {exc}\n")
@@ -1125,7 +1152,7 @@ class BahsGuiApp(BaseWindow):
             if copied:
                 self._append_log(f"[IN] Caricati in IN/: {', '.join(copied)}\n")
             next_state = "errore" if has_error else "pronto"
-            self._set_status_from_worker(next_state)
+            self._set_status_from_worker(next_state, progress_pct=None)
             self.after(0, self._on_upload_finished)
 
     def _on_upload_finished(self) -> None:
@@ -1925,7 +1952,7 @@ class BahsGuiApp(BaseWindow):
             status_holder,
             text="Pronto",
             font=("Segoe UI", 9, "bold"),
-            fg="#e6edf3" if HAS_TTKB else "#222222",
+            fg="#ffffff",
             bg=panel_bg,
         )
         self.status_text_lbl.pack(side=LEFT)
@@ -2390,8 +2417,9 @@ class BahsGuiApp(BaseWindow):
         state: str,
         current_step: int | None = None,
         total_steps: int | None = None,
+        progress_pct: int | None = None,
     ) -> None:
-        self.status_queue.put((state, current_step, total_steps))
+        self.status_queue.put((state, current_step, total_steps, progress_pct))
 
     def _poll_log_queue(self) -> None:
         while True:
@@ -2406,10 +2434,15 @@ class BahsGuiApp(BaseWindow):
 
         while True:
             try:
-                next_state, cur_step, tot_steps = self.status_queue.get_nowait()
+                next_state, cur_step, tot_steps, pct_val = self.status_queue.get_nowait()
             except queue.Empty:
                 break
-            self._set_status_state(next_state, current_step=cur_step, total_steps=tot_steps)
+            self._set_status_state(
+                next_state,
+                current_step=cur_step,
+                total_steps=tot_steps,
+                progress_pct=pct_val,
+            )
 
         self.after(80, self._poll_log_queue)
 
@@ -2600,6 +2633,7 @@ class BahsGuiApp(BaseWindow):
         total_steps = len(commands)
         final_state = "terminato"
         final_step: int | None = total_steps if total_steps > 0 else None
+        last_pct = 0
         try:
             for idx, (script_name, cmd) in enumerate(commands, start=1):
                 if self.stop_requested:
@@ -2608,7 +2642,9 @@ class BahsGuiApp(BaseWindow):
                     final_step = idx
                     break
 
-                self._set_status_from_worker("in_corso", current_step=idx, total_steps=total_steps)
+                start_pct = int(round(((idx - 1) / max(1, total_steps)) * 100.0))
+                last_pct = start_pct
+                self._set_status_from_worker("in_corso", current_step=idx, total_steps=total_steps, progress_pct=start_pct)
 
                 script_path = base_dir / script_name
                 if not script_path.is_file():
@@ -2644,7 +2680,26 @@ class BahsGuiApp(BaseWindow):
                     self.current_proc = proc
                     assert proc.stdout is not None
                     for line in proc.stdout:
-                        self._append_log(line)
+                        clean_line = ANSI_RE.sub("", line).rstrip("\r\n")
+                        m_prog = PROGRESS_RE.match(clean_line.strip())
+                        if m_prog:
+                            step_p = max(0.0, min(100.0, float(m_prog.group(1))))
+                            overall_p = int(round(((idx - 1) + (step_p / 100.0)) / max(1, total_steps) * 100.0))
+                            if overall_p != last_pct:
+                                last_pct = overall_p
+                                self._set_status_from_worker(
+                                    "in_corso",
+                                    current_step=idx,
+                                    total_steps=total_steps,
+                                    progress_pct=overall_p,
+                                )
+                            continue
+
+                        if not clean_line.strip():
+                            continue
+                        if "\r" in clean_line:
+                            clean_line = clean_line.split("\r")[-1]
+                        self._append_log(clean_line + "\n")
 
                     rc = proc.wait()
                     self.current_proc = None
@@ -2659,7 +2714,11 @@ class BahsGuiApp(BaseWindow):
                     final_state = "errore"
                     final_step = idx
                     break
+
+                done_pct = int(round((idx / max(1, total_steps)) * 100.0))
+                last_pct = done_pct
                 self._append_log(f"=== Completato {script_name} (Step {idx}/{total_steps}) ===\n")
+                self._set_status_from_worker("in_corso", current_step=idx, total_steps=total_steps, progress_pct=done_pct)
         except Exception as exc:
             self._append_log(f"\n[GUI][ERRORE] Eccezione imprevista: {exc}\n")
             final_state = "errore"
@@ -2669,7 +2728,13 @@ class BahsGuiApp(BaseWindow):
             if self.stop_requested:
                 self._kill_project_ffmpeg_processes(base_dir)
                 self._cleanup_video_temp_files(base_dir)
-            self._set_status_from_worker(final_state, current_step=final_step, total_steps=total_steps)
+            end_pct = 100 if final_state == "terminato" else last_pct
+            self._set_status_from_worker(
+                final_state,
+                current_step=final_step,
+                total_steps=total_steps,
+                progress_pct=end_pct,
+            )
             self.after(0, self._on_worker_finished)
 
     def _on_worker_finished(self) -> None:
@@ -2689,7 +2754,12 @@ class BahsGuiApp(BaseWindow):
         total_steps = len(commands)
         self.btn_run_all.configure(state=DISABLED)
         self.btn_stop.configure(state=NORMAL)
-        self._set_status_state("in_corso", current_step=1 if total_steps > 0 else None, total_steps=total_steps)
+        self._set_status_state(
+            "in_corso",
+            current_step=1 if total_steps > 0 else None,
+            total_steps=total_steps,
+            progress_pct=0 if total_steps > 0 else None,
+        )
         self.worker_thread = threading.Thread(target=self._run_commands_worker, args=(base_dir, commands), daemon=True)
         self.worker_thread.start()
 

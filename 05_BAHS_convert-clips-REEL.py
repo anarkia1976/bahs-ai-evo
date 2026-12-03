@@ -63,6 +63,11 @@ _MODEL_LOCK = threading.Lock()
 _LOADED_MODELS: dict[tuple[str, str], object] = {}
 
 
+def _emit_progress(pct: int) -> None:
+    clamped = max(0, min(100, int(pct)))
+    print(f"[PROGRESS] {clamped}%", flush=True)
+
+
 def format_clip_label(clip_path: Path) -> str:
     stem = clip_path.stem
     parts = stem.rsplit("_", 1)
@@ -278,6 +283,8 @@ def crea_clip_1080p_se_mancano(
     )
     assert proc.stdout is not None
     for line in proc.stdout:
+        if line.strip().startswith("[PROGRESS]"):
+            continue
         print(line, end="", flush=True)
     rc = proc.wait()
 
@@ -679,11 +686,14 @@ def main() -> None:
         active_clips.append((clip_p, out_p, tmp_p))
 
     if not active_clips:
+        _emit_progress(100)
         logger.info(f"[{SCRIPT_NAME}] Nessuna clip REEL da convertire (tutte esistenti o saltate).")
         return
 
     workers = 1 if gpu_info["primary_device"].startswith("cuda") else min(len(active_clips), max(1, res["max_workers"] // 2))
     bar_lock = threading.Lock()
+    total_active = len(active_clips)
+    last_pct = -1
 
     def _process_clip(item: tuple[Path, Path, Path]) -> tuple[str, str]:
         clip_p, out_p, tmp_p = item
@@ -724,8 +734,9 @@ def main() -> None:
             return clip_p.name, str(exc)
 
     errors: list[tuple[str, str]] = []
+    _emit_progress(0)
     with tqdm(
-        total=len(active_clips),
+        total=total_active,
         desc="05 | Converti REEL",
         unit="clip",
         colour="magenta",
@@ -742,6 +753,10 @@ def main() -> None:
                 with bar_lock:
                     bar.set_postfix_str(c_name)
                     bar.update(1)
+                    pct = int(round((bar.n / max(1, total_active)) * 100.0))
+                    if pct != last_pct:
+                        last_pct = pct
+                        _emit_progress(pct)
 
     if errors:
         plain_err = f"[ERRORE] [{SCRIPT_NAME}] Errori su {len(errors)} clip (log: {log_file.name})."

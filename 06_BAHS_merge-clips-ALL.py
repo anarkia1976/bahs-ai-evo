@@ -64,6 +64,11 @@ CYCLE_MIX_LIST = (
 )
 
 
+def _emit_progress(pct: int) -> None:
+    clamped = max(0, min(100, int(pct)))
+    print(f"[PROGRESS] {clamped}%", flush=True)
+
+
 def format_clip_label(clip_path: Path) -> str:
     stem = clip_path.stem
     parts = stem.rsplit("_", 1)
@@ -268,6 +273,7 @@ def main() -> None:
         print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
         return
     if azione == "skip":
+        _emit_progress(100)
         logger.info(f"[{SCRIPT_NAME}] Completato (SKIP): mantenuto '{out_file}'.")
         return
 
@@ -288,6 +294,7 @@ def main() -> None:
         norm_results: list[dict | None] = [None] * total_n
         workers = min(total_n, res["norm_workers"])
         bar_lock = threading.Lock()
+        last_pct = -1
 
         def _worker_norm(idx: int, clip_p: Path) -> tuple[int, Path, Path, float]:
             dst_p = step_tmp_dir / f"norm_{idx:03d}.mp4"
@@ -308,6 +315,7 @@ def main() -> None:
                 raise RuntimeError(f"Errore normalizzazione clip '{clip_p.name}': {err_norm}")
             return idx, clip_p, dst_p, out_dur
 
+        _emit_progress(0)
         with tqdm(
             total=total_steps,
             desc=f"06 | Unione Clip {fmt_slug}",
@@ -328,6 +336,10 @@ def main() -> None:
                         with bar_lock:
                             bar.set_postfix_str(format_clip_label(clip_p))
                             bar.update(1)
+                            pct = int(round((bar.n / max(1, total_steps)) * 100.0))
+                            if pct != last_pct:
+                                last_pct = pct
+                                _emit_progress(pct)
             except Exception as e:
                 print(f"\n{RED}[X] [{SCRIPT_NAME}] {e} (log: {log_file.name}).{RESET}", file=sys.stderr)
                 sys.exit(1)
@@ -412,6 +424,7 @@ def main() -> None:
                     sys.exit(1)
 
             bar.update(1)
+            _emit_progress(100)
 
         os.replace(tmp_out_file, out_file)
         size_mb = out_file.stat().st_size / (1024 * 1024)
