@@ -52,11 +52,16 @@ FHD_LOGO_MARGIN_X = 40
 FHD_LOGO_MARGIN_Y = 36
 
 # Formato REEL (1080x1920 verticale 9:16)
+# Circa 3/4 dell'altezza (1920 * 0.75 = 1440): partendo da 1380 il blocco cade intorno ai 3/4
 REEL_WIDTH = 1080
 REEL_HEIGHT = 1920
 REEL_LOGO_WIDTH = 98
 REEL_LOGO_MARGIN_X = 36
-REEL_LOGO_MARGIN_Y = 48
+REEL_LOGO_MARGIN_Y = 120
+REEL_THREE_QUARTER_Y = 1380
+
+# 1.0 = mantiene solo l'eventuale trasparenza nativa del file logo; < 1.0 aggiunge semitrasparenza extra
+LOGO_OPACITY = 0.70
 
 TEXT_DISPLAY_DURATION_SEC = 15.0
 DEFAULT_LINE_COLOR = "#00FF66"
@@ -163,7 +168,6 @@ def parse_video_flags(video_path: Path, tipo_raw: str = "HIGHLIGHTS") -> tuple[b
     fade, effect_slug = extract_stage_effect(video_path, default_fade=True)
     if tipo_raw.strip().upper() in NO_MUSIC_TYPES:
         return fade, False, effect_slug
-    # Evita falsi positivi quando il titolo/tipo contiene "music" (es. "WITH_MUSIC") ma non c'è uno stadio _with_..._music
     stem_low = video_path.stem.lower()
     has_music_stage = bool(re.search(r"_with_[a-z0-9_-]+_music(?:_|$)", stem_low))
     return fade, has_music_stage, effect_slug
@@ -416,12 +420,14 @@ def build_overlay_filter_complex(
     sub_font_path: Path | None = None,
     title_effect: str = DEFAULT_TITLE_EFFECT,
     subtitle_effect: str = DEFAULT_SUBTITLE_EFFECT,
+    logo_opacity: float = LOGO_OPACITY,
 ) -> tuple[str, str]:
     escaped_top = escape_drawtext(top_text.strip())
     escaped_sub = escape_drawtext(dynamic_text.strip())
     ffmpeg_line_col = normalize_ffmpeg_color(line_color)
     title_eff = normalize_text_effect(title_effect, DEFAULT_TITLE_EFFECT)
     sub_eff = normalize_text_effect(subtitle_effect, DEFAULT_SUBTITLE_EFFECT)
+    clamped_opacity = max(0.0, min(1.0, float(logo_opacity)))
 
     trans_time = min(0.8, max(0.25, duration_sec * 0.2))
     hold_end = max(trans_time, duration_sec - trans_time)
@@ -433,13 +439,13 @@ def build_overlay_filter_complex(
         target_w, target_h = REEL_WIDTH, REEL_HEIGHT
         logo_w = REEL_LOGO_WIDTH
         margin_x = REEL_LOGO_MARGIN_X
-        margin_y = REEL_LOGO_MARGIN_Y
+        logo_margin_y = REEL_LOGO_MARGIN_Y
         top_fontsize = 58
         sub_fontsize = 42
         line_h = 3
-        line_gap_top = 8
-        line_gap_sub = 8
-        max_line_w = max(220, target_w - (margin_x * 2) - (logo_w + 24 if has_logo else 0))
+        line_gap_top = 10
+        line_gap_sub = 10
+        max_line_w = max(240, target_w - (margin_x * 2) - (logo_w + 24 if has_logo else 0))
         line_w, _, _ = compute_dynamic_line_width(
             top_text=top_text,
             dynamic_text=dynamic_text,
@@ -455,7 +461,7 @@ def build_overlay_filter_complex(
         target_w, target_h = FHD_WIDTH, FHD_HEIGHT
         logo_w = FHD_LOGO_WIDTH
         margin_x = FHD_LOGO_MARGIN_X
-        margin_y = FHD_LOGO_MARGIN_Y
+        logo_margin_y = FHD_LOGO_MARGIN_Y
         top_fontsize = 64
         sub_fontsize = 58
         line_h = 4
@@ -488,17 +494,29 @@ def build_overlay_filter_complex(
     if has_logo:
         effective_logo_h = logo_h if logo_h > 0 else logo_w
         logo_x = max(0, target_w - margin_x - logo_w)
-        logo_y = max(0, target_h - margin_y - effective_logo_h)
-        filters.append(f"[1:v]format=rgba,scale={logo_w}:-1[logo]")
+        logo_y = max(0, target_h - logo_margin_y - effective_logo_h)
+        if clamped_opacity < 1.0:
+            filters.append(
+                f"[1:v]format=rgba,scale={logo_w}:-1,colorchannelmixer=aa={clamped_opacity:.3f}[logo]"
+            )
+        else:
+            filters.append(f"[1:v]format=rgba,scale={logo_w}:-1[logo]")
         filters.append(f"{base_label}[logo]overlay=x={logo_x}:y={logo_y}:format=auto[v_logo]")
         cur_label = "[v_logo]"
     else:
         cur_label = base_label
 
     text_x = margin_x
-    sub_y = max(margin_y, target_h - margin_y - sub_fontsize)
-    line_y = max(margin_y, sub_y - line_gap_sub - line_h)
-    top_y = max(margin_y, line_y - line_gap_top - top_fontsize)
+
+    if fmt_slug == "REEL":
+        # Posizionato circa ai 3/4 dell'altezza dello schermo (1920 * 0.75 = 1440)
+        top_y = REEL_THREE_QUARTER_Y
+        line_y = top_y + top_fontsize + line_gap_top
+        sub_y = line_y + line_h + line_gap_sub
+    else:
+        sub_y = max(logo_margin_y, target_h - logo_margin_y - sub_fontsize)
+        line_y = max(logo_margin_y, sub_y - line_gap_sub - line_h)
+        top_y = max(logo_margin_y, line_y - line_gap_top - top_fontsize)
 
     top_start_x = -line_w if title_eff in ("slide_left", "fade_slide_left") else target_w + 40
     top_start_y = -top_fontsize - 20 if title_eff == "slide_down" else target_h + 20
@@ -754,6 +772,7 @@ def main() -> None:
             sub_font_path=runtime_sub_font,
             title_effect=title_effect,
             subtitle_effect=subtitle_effect,
+            logo_opacity=LOGO_OPACITY,
         )
 
         cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(in_video)]
