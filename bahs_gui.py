@@ -82,6 +82,7 @@ TEXT_EFFECT_LABELS: dict[str, str] = {
     "Scorri dal basso": "slide_up",
     "Scorri dall'alto": "slide_down",
     "Scorri dal basso + Dissolvenza": "fade_slide_up",
+    "A blocchi (stile Canva)": "a_blocchi",
     "Statico (comparsa secca)": "static",
 }
 DEFAULT_TITLE_EFFECT_LABEL = "Dissolvenza (default titolo)"
@@ -2382,7 +2383,7 @@ class BahsGuiApp(BaseWindow):
         ).pack(side=LEFT, padx=(4, 0), fill=X, expand=True)
 
         self._add_param_guide(overlay_box, [
-            ("Default", "Titolo in dissolvenza + Sottotitolo scorrevole da sinistra con dissolvenza", "def. 15.0s"),
+            ("Default / A blocchi", "Dissolvenza, scorrimento o effetto 'A blocchi' (blocco bianco stile Canva)", "def. 15.0s"),
         ])
 
     def _build_assets_tab(self, parent: ttk.Frame) -> None:
@@ -2893,7 +2894,7 @@ class BahsGuiApp(BaseWindow):
 
         self._save_settings()
         base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
-        ensure_project_dirs(base_dir, include_model_dir=True)
+        ensure_project_dirs(root := base_dir, include_model_dir=True)
 
         total_steps = len(commands)
         self.btn_run_all.configure(state=DISABLED)
@@ -2904,7 +2905,7 @@ class BahsGuiApp(BaseWindow):
             total_steps=total_steps,
             progress_pct=0 if total_steps > 0 else None,
         )
-        self.worker_thread = threading.Thread(target=self._run_commands_worker, args=(base_dir, commands), daemon=True)
+        self.worker_thread = threading.Thread(target=self._run_commands_worker, args=(root, commands), daemon=True)
         self.worker_thread.start()
 
     def _start_full_pipeline(self) -> None:

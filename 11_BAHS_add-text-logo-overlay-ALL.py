@@ -52,7 +52,6 @@ FHD_LOGO_MARGIN_X = 40
 FHD_LOGO_MARGIN_Y = 36
 
 # Formato REEL (1080x1920 verticale 9:16)
-# Circa 3/4 dell'altezza (1920 * 0.75 = 1440): partendo da 1380 il blocco cade intorno ai 3/4
 REEL_WIDTH = 1080
 REEL_HEIGHT = 1920
 REEL_LOGO_WIDTH = 98
@@ -65,6 +64,7 @@ LOGO_OPACITY = 0.70
 
 TEXT_DISPLAY_DURATION_SEC = 15.0
 DEFAULT_LINE_COLOR = "#00FF66"
+BLOCKS_ANIM_FPS = 30
 
 TEXT_EFFECT_CHOICES = (
     "fade",
@@ -74,6 +74,7 @@ TEXT_EFFECT_CHOICES = (
     "slide_up",
     "slide_down",
     "fade_slide_up",
+    "a_blocchi",
     "static",
 )
 DEFAULT_TITLE_EFFECT = "fade"
@@ -86,7 +87,9 @@ def _emit_progress(pct: int) -> None:
 
 
 def normalize_text_effect(raw_effect: str | None, fallback: str) -> str:
-    val = (raw_effect or "").strip().lower()
+    val = (raw_effect or "").strip().lower().replace(" ", "_")
+    if val in ("a_blocchi", "blocchi", "block", "blocks_reveal"):
+        return "a_blocchi"
     if val in TEXT_EFFECT_CHOICES:
         return val
     return fallback
@@ -144,6 +147,260 @@ def build_motion_expressions(
         return str(target_x), y_expr, a_expr
 
     return str(target_x), str(target_y), alpha_fade
+
+
+def _ease_out_cubic(u: float) -> float:
+    x = max(0.0, min(1.0, u))
+    return 1.0 - ((1.0 - x) ** 3)
+
+
+def _ease_in_cubic(u: float) -> float:
+    x = max(0.0, min(1.0, u))
+    return x ** 3
+
+
+def _load_pil_font(font_path: Path | None, size: int):
+    if HAS_PIL and ImageFont is not None and font_path and font_path.is_file():
+        try:
+            return ImageFont.truetype(str(font_path), size=int(size))
+        except Exception:
+            pass
+    if HAS_PIL and ImageFont is not None:
+        return ImageFont.load_default()
+    return None
+
+
+def _draw_text_with_shadow(
+    draw,
+    pos: tuple[int, int],
+    text: str,
+    font,
+    fill=(255, 255, 255, 255),
+    shadow_color=(0, 0, 0, 215),
+    shadow_offset=(2, 2),
+) -> None:
+    x, y = pos
+    sx, sy = shadow_offset
+    if shadow_color and shadow_color[3] > 0:
+        draw.text((x + sx, y + sy), text, font=font, fill=shadow_color)
+    draw.text((x, y), text, font=font, fill=fill)
+
+
+def _render_blocks_reveal_band(
+    width: int,
+    height: int,
+    text_x: int,
+    text_y: int,
+    text: str,
+    font,
+    block_w: int,
+    block_h: int,
+    block_y: int,
+    t: float,
+    t0: float,
+    t_reveal_end: float,
+    t_out_start: float,
+    t_out_mid: float,
+    t_out_end: float,
+    fps: int,
+):
+    """
+    Genera un singolo frame RGBA trasparente per una fascia (titolo o sottotitolo)
+    con animazione 'Blocks Reveal' in stile Canva.
+    """
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    box_left = None
+    box_right = None
+    reveal_frontier_x = float(text_x - 10)
+
+    if t < t0:
+        box_left = float(text_x)
+        box_right = float(text_x + block_w)
+        reveal_frontier_x = float(text_x - 10)
+    elif t < t_reveal_end:
+        dur = max(1.0 / fps, t_reveal_end - t0)
+        p = _ease_out_cubic((t - t0) / dur)
+        box_left = float(text_x) + float(block_w) * p
+        box_right = float(text_x + block_w)
+        reveal_frontier_x = box_left + 8.0
+    elif t < t_out_start:
+        box_left = None
+        box_right = None
+        reveal_frontier_x = float(text_x + block_w + 50)
+    elif t < t_out_mid:
+        dur = max(1.0 / fps, t_out_mid - t_out_start)
+        p = _ease_in_cubic((t - t_out_start) / dur)
+        box_left = float(text_x)
+        box_right = float(text_x) + float(block_w) * p
+        reveal_frontier_x = float(text_x + block_w + 50)
+    elif t < t_out_end:
+        dur = max(1.0 / fps, t_out_end - t_out_mid)
+        p = _ease_out_cubic((t - t_out_mid) / dur)
+        box_left = float(text_x) + float(block_w) * p
+        box_right = float(text_x + block_w)
+        reveal_frontier_x = float(text_x + block_w + 50)
+    else:
+        box_left = None
+        box_right = None
+        reveal_frontier_x = float(text_x + block_w + 50)
+
+    if t >= t0:
+        if t < t_reveal_end:
+            txt_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            txt_draw = ImageDraw.Draw(txt_layer, "RGBA")
+            _draw_text_with_shadow(txt_draw, (text_x, text_y), text, font)
+            clip_x = max(text_x, min(width, int(round(reveal_frontier_x))))
+            mask = Image.new("L", (width, height), 0)
+            mask_draw = ImageDraw.Draw(mask)
+            mask_draw.rectangle([0, 0, clip_x, height], fill=255)
+            img = Image.alpha_composite(
+                img,
+                Image.composite(txt_layer, Image.new("RGBA", (width, height), (0, 0, 0, 0)), mask),
+            )
+            draw = ImageDraw.Draw(img, "RGBA")
+        elif t < t_out_mid:
+            _draw_text_with_shadow(draw, (text_x, text_y), text, font)
+        elif t < t_out_end and box_left is not None:
+            txt_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            txt_draw = ImageDraw.Draw(txt_layer, "RGBA")
+            _draw_text_with_shadow(txt_draw, (text_x, text_y), text, font)
+            img = Image.alpha_composite(img, txt_layer)
+            draw = ImageDraw.Draw(img, "RGBA")
+
+    if t_out_start <= t < t_out_mid:
+        dur = max(1.0 / fps, t_out_mid - t_out_start)
+        p = _ease_in_cubic((t - t_out_start) / dur)
+        cover_right = int(round(float(text_x) + float(block_w) * p))
+        if cover_right > text_x:
+            hide_mask = Image.new("L", (width, height), 0)
+            hide_draw = ImageDraw.Draw(hide_mask)
+            hide_draw.rectangle([text_x, block_y, cover_right, block_y + block_h], fill=255)
+            cur_a = img.split()[3]
+            new_a = Image.composite(Image.new("L", (width, height), 0), cur_a, hide_mask)
+            img.putalpha(new_a)
+            draw = ImageDraw.Draw(img, "RGBA")
+
+    if box_left is not None and box_right is not None:
+        x0 = max(0, min(width, int(round(box_left))))
+        x1 = max(0, min(width, int(round(box_right))))
+        y0 = max(0, min(height, int(round(block_y))))
+        y1 = max(0, min(height, int(round(block_y + block_h))))
+        if x1 > x0 and y1 > y0:
+            draw.rectangle([x0, y0, x1, y1], fill=(255, 255, 255, 255))
+
+    return img
+
+
+def generate_blocks_reveal_sequence(
+    out_frames_dir: Path,
+    width: int,
+    height: int,
+    duration_sec: float,
+    fps: int,
+    top_enabled: bool,
+    top_text: str,
+    top_font_path: Path | None,
+    top_fontsize: int,
+    top_x: int,
+    top_y: int,
+    top_block_w: int,
+    top_block_h: int,
+    top_block_y: int,
+    sub_enabled: bool,
+    sub_text: str,
+    sub_font_path: Path | None,
+    sub_fontsize: int,
+    sub_x: int,
+    sub_y: int,
+    sub_block_w: int,
+    sub_block_h: int,
+    sub_block_y: int,
+    logger: logging.Logger,
+) -> Path | None:
+    """
+    Genera una sequenza di frame PNG trasparenti (RGBA) con l'animazione 'Blocks Reveal'
+    di Canva per titolo e/o sottotitolo. Restituisce il pattern path `frame_%04d.png`.
+    """
+    if not HAS_PIL or Image is None or ImageDraw is None:
+        logger.warning(f"[{SCRIPT_NAME}] Pillow non disponibile: impossibile generare sequenza a_blocchi.")
+        return None
+
+    out_frames_dir.mkdir(parents=True, exist_ok=True)
+    num_frames = max(1, int(round(duration_sec * fps)))
+
+    trans_time = min(0.85, max(0.30, duration_sec * 0.22))
+    hold_end = max(trans_time + 0.10, duration_sec - trans_time)
+
+    top_font = _load_pil_font(top_font_path, top_fontsize) if top_enabled else None
+    sub_font = _load_pil_font(sub_font_path, sub_fontsize) if sub_enabled else None
+
+    t0_top = 0.0
+    t_rev_top = t0_top + max(0.22, trans_time * 0.70)
+    t_out_s_top = max(t_rev_top + 0.05, hold_end)
+    t_out_m_top = min(duration_sec, t_out_s_top + max(0.20, trans_time * 0.55))
+    t_out_e_top = min(duration_sec, t_out_m_top + max(0.18, trans_time * 0.45))
+
+    t0_sub = 0.14 if top_enabled else 0.0
+    t_rev_sub = min(duration_sec, t0_sub + max(0.24, trans_time * 0.75))
+    t_out_s_sub = max(t_rev_sub + 0.05, hold_end + 0.08)
+    t_out_m_sub = min(duration_sec, t_out_s_sub + max(0.22, trans_time * 0.55))
+    t_out_e_sub = min(duration_sec, t_out_m_sub + max(0.18, trans_time * 0.45))
+
+    for idx in range(num_frames):
+        t = idx / float(fps)
+        frame = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+
+        if top_enabled:
+            top_layer = _render_blocks_reveal_band(
+                width=width,
+                height=height,
+                text_x=top_x,
+                text_y=top_y,
+                text=top_text,
+                font=top_font,
+                block_w=top_block_w,
+                block_h=top_block_h,
+                block_y=top_block_y,
+                t=t,
+                t0=t0_top,
+                t_reveal_end=t_rev_top,
+                t_out_start=t_out_s_top,
+                t_out_mid=t_out_m_top,
+                t_out_end=t_out_e_top,
+                fps=fps,
+            )
+            frame = Image.alpha_composite(frame, top_layer)
+
+        if sub_enabled:
+            sub_layer = _render_blocks_reveal_band(
+                width=width,
+                height=height,
+                text_x=sub_x,
+                text_y=sub_y,
+                text=sub_text,
+                font=sub_font,
+                block_w=sub_block_w,
+                block_h=sub_block_h,
+                block_y=sub_block_y,
+                t=t,
+                t0=t0_sub,
+                t_reveal_end=t_rev_sub,
+                t_out_start=t_out_s_sub,
+                t_out_mid=t_out_m_sub,
+                t_out_end=t_out_e_sub,
+                fps=fps,
+            )
+            frame = Image.alpha_composite(frame, sub_layer)
+
+        frame_path = out_frames_dir / f"frame_{idx:04d}.png"
+        frame.save(frame_path, format="PNG", optimize=False)
+
+    logger.info(
+        f"[{SCRIPT_NAME}] Sequenza Pillow 'a_blocchi' generata: {num_frames} frame ({fps} fps) in '{out_frames_dir}'"
+    )
+    return out_frames_dir / "frame_%04d.png"
 
 
 def normalize_ffmpeg_color(raw_color: str, fallback: str = DEFAULT_LINE_COLOR) -> str:
@@ -421,6 +678,10 @@ def build_overlay_filter_complex(
     title_effect: str = DEFAULT_TITLE_EFFECT,
     subtitle_effect: str = DEFAULT_SUBTITLE_EFFECT,
     logo_opacity: float = LOGO_OPACITY,
+    pil_anim_input_idx: int | None = None,
+    pil_anim_duration_sec: float = 0.0,
+    skip_top_drawtext: bool = False,
+    skip_sub_drawtext: bool = False,
 ) -> tuple[str, str]:
     escaped_top = escape_drawtext(top_text.strip())
     escaped_sub = escape_drawtext(dynamic_text.strip())
@@ -495,12 +756,13 @@ def build_overlay_filter_complex(
         effective_logo_h = logo_h if logo_h > 0 else logo_w
         logo_x = max(0, target_w - margin_x - logo_w)
         logo_y = max(0, target_h - logo_margin_y - effective_logo_h)
+        logo_in_idx = 1
         if clamped_opacity < 1.0:
             filters.append(
-                f"[1:v]format=rgba,scale={logo_w}:-1,colorchannelmixer=aa={clamped_opacity:.3f}[logo]"
+                f"[{logo_in_idx}:v]format=rgba,scale={logo_w}:-1,colorchannelmixer=aa={clamped_opacity:.3f}[logo]"
             )
         else:
-            filters.append(f"[1:v]format=rgba,scale={logo_w}:-1[logo]")
+            filters.append(f"[{logo_in_idx}:v]format=rgba,scale={logo_w}:-1[logo]")
         filters.append(f"{base_label}[logo]overlay=x={logo_x}:y={logo_y}:format=auto[v_logo]")
         cur_label = "[v_logo]"
     else:
@@ -509,7 +771,6 @@ def build_overlay_filter_complex(
     text_x = margin_x
 
     if fmt_slug == "REEL":
-        # Posizionato circa ai 3/4 dell'altezza dello schermo (1920 * 0.75 = 1440)
         top_y = REEL_THREE_QUARTER_Y
         line_y = top_y + top_fontsize + line_gap_top
         sub_y = line_y + line_h + line_gap_sub
@@ -544,24 +805,39 @@ def build_overlay_filter_complex(
         duration_sec=duration_sec,
     )
 
-    filters.append(
-        f"{cur_label}drawtext=text='{escaped_top}'{top_font_opt}:fontcolor=white:fontsize={top_fontsize}:"
-        f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
-        f"x='{top_x_expr}':y='{top_y_expr}':alpha='{top_alpha}':enable='between(t\\,0\\,{duration_sec})'[v_top]"
-    )
+    if not skip_top_drawtext:
+        filters.append(
+            f"{cur_label}drawtext=text='{escaped_top}'{top_font_opt}:fontcolor=white:fontsize={top_fontsize}:"
+            f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
+            f"x='{top_x_expr}':y='{top_y_expr}':alpha='{top_alpha}':enable='between(t\\,0\\,{duration_sec})'[v_top]"
+        )
+        cur_label = "[v_top]"
 
     filters.append(
-        f"[v_top]drawbox=x={text_x}:y={line_y}:w={line_w}:h={line_h}:color={ffmpeg_line_col}@0.95:t=fill:"
+        f"{cur_label}drawbox=x={text_x}:y={line_y}:w={line_w}:h={line_h}:color={ffmpeg_line_col}@0.95:t=fill:"
         f"enable='between(t\\,0\\,{duration_sec})'[v_line]"
     )
+    cur_label = "[v_line]"
 
-    filters.append(
-        f"[v_line]drawtext=text='{escaped_sub}'{sub_font_opt}:fontcolor=white:fontsize={sub_fontsize}:"
-        f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
-        f"x='{sub_x_expr}':y='{sub_y_expr}':alpha='{sub_alpha}':enable='between(t\\,0\\,{duration_sec})'[vout]"
-    )
+    if not skip_sub_drawtext:
+        filters.append(
+            f"{cur_label}drawtext=text='{escaped_sub}'{sub_font_opt}:fontcolor=white:fontsize={sub_fontsize}:"
+            f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
+            f"x='{sub_x_expr}':y='{sub_y_expr}':alpha='{sub_alpha}':enable='between(t\\,0\\,{duration_sec})'[v_sub]"
+        )
+        cur_label = "[v_sub]"
 
-    return ";".join(filters), "[vout]"
+    if pil_anim_input_idx is not None and pil_anim_duration_sec > 0:
+        filters.append(
+            f"[{pil_anim_input_idx}:v]format=rgba,setpts=PTS-STARTPTS[pil_anim]"
+        )
+        filters.append(
+            f"{cur_label}[pil_anim]overlay=x=0:y=0:format=auto:enable='between(t\\,0\\,{pil_anim_duration_sec})'[vout]"
+        )
+        cur_label = "[vout]"
+
+    filters.append(f"{cur_label}null[vfinal]")
+    return ";".join(filters), "[vfinal]"
 
 
 def gestione_file_esistente(out_file: Path, auto: bool, logger: logging.Logger) -> str:
@@ -726,6 +1002,7 @@ def main() -> None:
     out_file = dirs["final"] / stage_name
     pid = os.getpid()
     tmp_out_file = dirs["tmp"] / f"{Path(stage_name).stem}_{pid}.part.mp4"
+    pil_frames_dir = dirs["tmp"] / f"pil_blocks_{pid}"
 
     logger.info(
         f"[{SCRIPT_NAME}] Input='{in_video}' | fade={fade_flag} | music={music_flag} | effect='{effect_slug}' | "
@@ -757,6 +1034,96 @@ def main() -> None:
         already_norm = is_video_already_normalized(vid_meta, target_w, target_h)
         logo_h = get_scaled_logo_height(logo_path, logo_target_w) if logo_path else 0
 
+        if fmt_slug == "REEL":
+            margin_x = REEL_LOGO_MARGIN_X
+            logo_w = REEL_LOGO_WIDTH
+            top_fontsize = 58
+            sub_fontsize = 42
+            line_h = 3
+            line_gap_top = 10
+            line_gap_sub = 10
+            max_line_w = max(240, target_w - (margin_x * 2) - (logo_w + 24 if has_logo else 0))
+            line_w, top_measured_w, sub_measured_w = compute_dynamic_line_width(
+                top_text=top_text,
+                dynamic_text=dynamic_text,
+                top_font_path=runtime_title_font,
+                sub_font_path=runtime_sub_font,
+                top_fontsize=top_fontsize,
+                sub_fontsize=sub_fontsize,
+                min_width=240,
+                max_width=max_line_w,
+                extra_padding=16,
+            )
+            top_y = REEL_THREE_QUARTER_Y
+            line_y = top_y + top_fontsize + line_gap_top
+            sub_y = line_y + line_h + line_gap_sub
+        else:
+            margin_x = FHD_LOGO_MARGIN_X
+            logo_w = FHD_LOGO_WIDTH
+            top_fontsize = 64
+            sub_fontsize = 58
+            line_h = 4
+            line_gap_top = 8
+            line_gap_sub = 10
+            max_line_w = max(320, target_w - (margin_x * 2) - (logo_w + 28 if has_logo else 0))
+            line_w, top_measured_w, sub_measured_w = compute_dynamic_line_width(
+                top_text=top_text,
+                dynamic_text=dynamic_text,
+                top_font_path=runtime_title_font,
+                sub_font_path=runtime_sub_font,
+                top_fontsize=top_fontsize,
+                sub_fontsize=sub_fontsize,
+                min_width=320,
+                max_width=max_line_w,
+                extra_padding=20,
+            )
+            sub_y = max(FHD_LOGO_MARGIN_Y, target_h - FHD_LOGO_MARGIN_Y - sub_fontsize)
+            line_y = max(FHD_LOGO_MARGIN_Y, sub_y - line_gap_sub - line_h)
+            top_y = max(FHD_LOGO_MARGIN_Y, line_y - line_gap_top - top_fontsize)
+
+        use_pil_top = (title_effect == "a_blocchi")
+        use_pil_sub = (subtitle_effect == "a_blocchi")
+        pil_pattern: Path | None = None
+
+        if use_pil_top or use_pil_sub:
+            top_block_w = max(180, min(max_line_w, top_measured_w + 28))
+            top_block_h = top_fontsize + 12
+            top_block_y = max(0, top_y - 4)
+
+            sub_block_w = max(200, min(max_line_w, sub_measured_w + 28))
+            sub_block_h = int(round(sub_fontsize * 2.15))
+            sub_block_y = max(0, sub_y - 4)
+
+            pil_pattern = generate_blocks_reveal_sequence(
+                out_frames_dir=pil_frames_dir,
+                width=target_w,
+                height=target_h,
+                duration_sec=display_sec,
+                fps=BLOCKS_ANIM_FPS,
+                top_enabled=use_pil_top,
+                top_text=top_text,
+                top_font_path=runtime_title_font,
+                top_fontsize=top_fontsize,
+                top_x=margin_x,
+                top_y=top_y,
+                top_block_w=top_block_w,
+                top_block_h=top_block_h,
+                top_block_y=top_block_y,
+                sub_enabled=use_pil_sub,
+                sub_text=dynamic_text,
+                sub_font_path=runtime_sub_font,
+                sub_fontsize=sub_fontsize,
+                sub_x=margin_x,
+                sub_y=sub_y,
+                sub_block_w=sub_block_w,
+                sub_block_h=sub_block_h,
+                sub_block_y=sub_block_y,
+                logger=logger,
+            )
+            if pil_pattern is None:
+                use_pil_top = False
+                use_pil_sub = False
+
         filter_complex, v_out_label = build_overlay_filter_complex(
             fmt_slug=fmt_slug,
             top_text=top_text,
@@ -773,11 +1140,17 @@ def main() -> None:
             title_effect=title_effect,
             subtitle_effect=subtitle_effect,
             logo_opacity=LOGO_OPACITY,
+            pil_anim_input_idx=(2 if has_logo else 1) if pil_pattern else None,
+            pil_anim_duration_sec=display_sec if pil_pattern else 0.0,
+            skip_top_drawtext=use_pil_top,
+            skip_sub_drawtext=use_pil_sub,
         )
 
         cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(in_video)]
         if logo_path:
             cmd.extend(["-i", str(logo_path)])
+        if pil_pattern:
+            cmd.extend(["-framerate", str(BLOCKS_ANIM_FPS), "-i", str(pil_pattern)])
 
         cmd.extend([
             "-filter_complex", filter_complex,
@@ -870,6 +1243,7 @@ def main() -> None:
         logger.info(f"[{SCRIPT_NAME}] Completato con successo: '{out_file}' ({size_mb:.2f} MB)")
     finally:
         cleanup_temp_paths([tmp_out_file, runtime_title_font, runtime_sub_font], logger)
+        shutil.rmtree(pil_frames_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
