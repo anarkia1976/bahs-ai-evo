@@ -174,8 +174,8 @@ class BahsGuiApp(BaseWindow):
             super().__init__()
 
         self.title("BAHS · Basketball Highlights Automation Suite")
-        self.geometry("1180x820")
-        self.minsize(720, 480)
+        self.geometry("1180x860")
+        self.minsize(720, 520)
 
         self._icon_cache: dict[tuple[str, str, int, str, str], tk.PhotoImage] = {}
         self._icon_buttons: list[tuple[ttk.Button, str, str, int]] = []
@@ -220,11 +220,12 @@ class BahsGuiApp(BaseWindow):
         self._blink_after_id: str | None = None
 
         self._window_icon_img: tk.PhotoImage | None = None
+        self._header_ball_img: tk.PhotoImage | None = None
         self._extra_logo_img: tk.PhotoImage | None = None
         self._asset_tab_logo_img: tk.PhotoImage | None = None
         self._asset_tab_font_title_img: tk.PhotoImage | None = None
         self._asset_tab_font_sub_img: tk.PhotoImage | None = None
-        self._last_normal_geometry: str = "1180x820"
+        self._last_normal_geometry: str = "1180x860"
 
         self._load_settings()
         self.bind("<Configure>", self._on_window_configure)
@@ -338,7 +339,7 @@ class BahsGuiApp(BaseWindow):
             size_part = geom.split("+", 1)[0]
             w_str, h_str = size_part.lower().split("x", 1)
             w_val = max(720, int(w_str))
-            h_val = max(480, int(h_str))
+            h_val = max(520, int(h_str))
             rest = geom[len(size_part):]
 
             if rest.startswith("+"):
@@ -718,36 +719,72 @@ class BahsGuiApp(BaseWindow):
         self._save_settings()
 
     def _build_basketball_pil_image(self, size: int = 64):
-        img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        scale = 4
+        canvas_sz = size * scale
+        img = Image.new("RGBA", (canvas_sz, canvas_sz), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
 
-        pad = max(2, size // 16)
-        cx = cy = size / 2.0
-        r = (size - 2 * pad) / 2.0
-        line_w = max(2, size // 24)
+        pad = max(8, canvas_sz // 14)
+        cx = cy = canvas_sz / 2.0
+        r = (canvas_sz - 2 * pad) / 2.0
+        line_w = max(6, canvas_sz // 22)
+
+        for step in range(4, 0, -1):
+            expand = step * (canvas_sz * 0.016)
+            alpha_glow = int(18 * (5 - step))
+            draw.ellipse(
+                [pad - expand, pad - expand, canvas_sz - pad + expand, canvas_sz - pad + expand],
+                fill=(249, 115, 22, alpha_glow),
+            )
 
         draw.ellipse(
-            [pad, pad, size - pad, size - pad],
-            fill=(249, 115, 22, 255),
-            outline=(67, 20, 7, 255),
-            width=line_w,
+            [pad, pad, canvas_sz - pad, canvas_sz - pad],
+            fill=(234, 88, 12, 255),
         )
 
-        draw.line([(pad + 1, cy), (size - pad - 1, cy)], fill=(67, 20, 7, 255), width=line_w)
-        draw.line([(cx, pad + 1), (cx, size - pad - 1)], fill=(67, 20, 7, 255), width=line_w)
+        layers = [
+            (0.95, -0.04, -0.04, (249, 115, 22, 255)),
+            (0.80, -0.10, -0.10, (251, 146, 60, 255)),
+            (0.54, -0.18, -0.18, (253, 186, 116, 180)),
+            (0.26, -0.26, -0.26, (255, 237, 213, 140)),
+        ]
+        for rad_ratio, dx_ratio, dy_ratio, col in layers:
+            lr = r * rad_ratio
+            lcx = cx + r * dx_ratio
+            lcy = cy + r * dy_ratio
+            draw.ellipse([lcx - lr, lcy - lr, lcx + lr, lcy + lr], fill=col)
+
+        seam_layer = Image.new("RGBA", (canvas_sz, canvas_sz), (0, 0, 0, 0))
+        seam_draw = ImageDraw.Draw(seam_layer)
+        seam_col = (55, 18, 6, 245)
+
+        seam_draw.line([(pad + 2, cy), (canvas_sz - pad - 2, cy)], fill=seam_col, width=line_w)
+        seam_draw.line([(cx, pad + 2), (cx, canvas_sz - pad - 2)], fill=seam_col, width=line_w)
 
         left_pts = []
         right_pts = []
-        for step in range(-16, 17):
-            t = step / 16.0
-            y = cy + t * (r * 0.88)
+        for step in range(-28, 29):
+            t = step / 28.0
+            y = cy + t * (r * 0.94)
             curve_dx = math.cos(t * math.pi / 2.0) * (r * 0.56)
             left_pts.append((cx - curve_dx, y))
             right_pts.append((cx + curve_dx, y))
 
-        draw.line(left_pts, fill=(67, 20, 7, 255), width=line_w)
-        draw.line(right_pts, fill=(67, 20, 7, 255), width=line_w)
-        return img
+        seam_draw.line(left_pts, fill=seam_col, width=line_w, joint="curve")
+        seam_draw.line(right_pts, fill=seam_col, width=line_w, joint="curve")
+
+        mask = Image.new("L", (canvas_sz, canvas_sz), 0)
+        mask_draw = ImageDraw.Draw(mask)
+        mask_draw.ellipse([pad + 2, pad + 2, canvas_sz - pad - 2, canvas_sz - pad - 2], fill=255)
+        img.paste(seam_layer, (0, 0), mask)
+
+        draw.ellipse(
+            [pad, pad, canvas_sz - pad, canvas_sz - pad],
+            outline=(67, 20, 7, 255),
+            width=max(5, line_w - 1),
+        )
+
+        return img.resize((size, size), Image.Resampling.LANCZOS)
 
     def _set_basketball_window_icon(self) -> None:
         if not HAS_PIL:
@@ -853,6 +890,104 @@ class BahsGuiApp(BaseWindow):
         except Exception:
             pass
         return "#f0f0f0"
+
+    def _get_box_border_color(self) -> str:
+        if HAS_TTKB:
+            try:
+                border_col = self.style.colors.get("border")
+                if border_col:
+                    return border_col
+            except Exception:
+                pass
+            return "#3e444a"
+        return "#cbd5e1"
+
+    def _build_header_banner(self, parent: ttk.Frame) -> None:
+        banner_bg = "#131722" if HAS_TTKB else "#1e293b"
+        border_col = self._get_box_border_color()
+        accent_orange = "#f97316"
+        accent_amber = "#fb923c"
+        title_fg = "#f8fafc"
+        sub_fg = "#94a3b8"
+
+        banner = tk.Frame(
+            parent,
+            bg=banner_bg,
+            highlightbackground=border_col,
+            highlightcolor=border_col,
+            highlightthickness=1,
+            bd=0,
+        )
+        banner.pack(fill=X, pady=(0, 8))
+
+        inner = tk.Frame(banner, bg=banner_bg, padx=14, pady=9)
+        inner.pack(fill=X)
+
+        if HAS_PIL:
+            try:
+                ball_pil = self._build_basketball_pil_image(54)
+                bg_canvas = Image.new("RGBA", ball_pil.size, _hex_to_rgb(banner_bg) + (255,))
+                comp = Image.alpha_composite(bg_canvas, ball_pil)
+                self._header_ball_img = ImageTk.PhotoImage(comp)
+                ball_lbl = tk.Label(
+                    inner,
+                    image=self._header_ball_img,
+                    bg=banner_bg,
+                    bd=0,
+                    highlightthickness=0,
+                )
+                ball_lbl.pack(side=LEFT, padx=(0, 14))
+            except Exception:
+                self._header_ball_img = None
+
+        title_block = tk.Frame(inner, bg=banner_bg)
+        title_block.pack(side=LEFT, fill=X, expand=True)
+
+        top_title_row = tk.Frame(title_block, bg=banner_bg)
+        top_title_row.pack(anchor=W)
+
+        tk.Label(
+            top_title_row,
+            text="BAHS",
+            font=("Segoe UI", 17, "bold"),
+            fg=title_fg,
+            bg=banner_bg,
+        ).pack(side=LEFT)
+
+        tk.Label(
+            top_title_row,
+            text=" · ",
+            font=("Segoe UI", 15, "bold"),
+            fg=accent_orange,
+            bg=banner_bg,
+        ).pack(side=LEFT)
+
+        tk.Label(
+            top_title_row,
+            text="Basketball Highlights Automation Suite",
+            font=("Segoe UI", 12, "bold"),
+            fg=accent_amber,
+            bg=banner_bg,
+        ).pack(side=LEFT, padx=(0, 10))
+
+        pill = tk.Label(
+            top_title_row,
+            text=" AI TRACKING & AUTO-EDIT ",
+            font=("Segoe UI", 7, "bold"),
+            fg="#ffffff",
+            bg="#ea580c",
+            padx=6,
+            pady=2,
+        )
+        pill.pack(side=LEFT)
+
+        tk.Label(
+            title_block,
+            text="Estrazione automatica azioni, tracking YOLO 9:16, montaggio clip, audio mix e grafica overlay",
+            font=("Segoe UI", 8),
+            fg=sub_fg,
+            bg=banner_bg,
+        ).pack(anchor=W, pady=(2, 0))
 
     def _format_status_label(
         self,
@@ -1305,12 +1440,22 @@ class BahsGuiApp(BaseWindow):
         ])
         return tracks[0] if tracks else None
 
-    def _load_scaled_photo(self, file_path: Path, max_w: int, max_h: int) -> tk.PhotoImage | None:
+    def _load_scaled_photo(
+        self,
+        file_path: Path,
+        max_w: int,
+        max_h: int,
+        bg_hex: str | None = None,
+    ) -> tk.PhotoImage | None:
         if HAS_PIL:
             pil_img = Image.open(file_path)
-            if pil_img.mode not in ("RGB", "RGBA"):
+            if pil_img.mode != "RGBA":
                 pil_img = pil_img.convert("RGBA")
             pil_img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+            if bg_hex:
+                bg_rgba = _hex_to_rgb(bg_hex) + (255,)
+                canvas_bg = Image.new("RGBA", pil_img.size, bg_rgba)
+                pil_img = Image.alpha_composite(canvas_bg, pil_img)
             return ImageTk.PhotoImage(pil_img)
 
         tk_img = tk.PhotoImage(file=str(file_path))
@@ -1409,9 +1554,13 @@ class BahsGuiApp(BaseWindow):
         font_sub_file: Path | None,
     ) -> None:
         if hasattr(self, "asset_logo_preview_lbl"):
+            bg_hex = self._get_panel_bg(self.asset_logo_preview_lbl.master)
+            self.asset_logo_preview_lbl.configure(bg=bg_hex)
             if logo_file and logo_file.is_file():
                 try:
-                    self._asset_tab_logo_img = self._load_scaled_photo(logo_file, max_w=110, max_h=54)
+                    self._asset_tab_logo_img = self._load_scaled_photo(
+                        logo_file, max_w=110, max_h=54, bg_hex=bg_hex
+                    )
                     if self._asset_tab_logo_img is not None:
                         self.asset_logo_preview_lbl.configure(
                             image=self._asset_tab_logo_img,
@@ -1638,9 +1787,13 @@ class BahsGuiApp(BaseWindow):
             self._append_log(f"[MUSIC] Caricato {kind}: {target_path.name}\n")
 
     def _refresh_extra_logo(self) -> None:
+        if not hasattr(self, "logo_preview_lbl"):
+            return
         root = Path(self.base_dir_var.get().strip() or ".").resolve()
         logo_path = self._find_extra_logo(root)
         max_w, max_h = 150, 82
+        bg_hex = self._get_panel_bg(self.logo_preview_lbl.master)
+        self.logo_preview_lbl.configure(bg=bg_hex)
 
         if not logo_path:
             self._extra_logo_img = None
@@ -1648,7 +1801,7 @@ class BahsGuiApp(BaseWindow):
             return
 
         try:
-            scaled_img = self._load_scaled_photo(logo_path, max_w=max_w, max_h=max_h)
+            scaled_img = self._load_scaled_photo(logo_path, max_w=max_w, max_h=max_h, bg_hex=bg_hex)
             if scaled_img is not None:
                 self._extra_logo_img = scaled_img
                 self.logo_preview_lbl.configure(
@@ -1767,6 +1920,8 @@ class BahsGuiApp(BaseWindow):
         main_pad = ttk.Frame(root_scroll, padding=10)
         main_pad.pack(fill=BOTH, expand=True)
 
+        self._build_header_banner(main_pad)
+
         top_box = ttk.LabelFrame(main_pad, text="  Progetto & Risorse di Sistema  ", padding=8)
         top_box.pack(fill=X, pady=(0, 8))
 
@@ -1841,7 +1996,7 @@ class BahsGuiApp(BaseWindow):
             icon_color="#94a3b8",
         ).pack(side=LEFT)
 
-        bg_logo = "#181b20" if HAS_TTKB else top_box.cget("background")
+        bg_logo = self._get_panel_bg(top_grid)
         self.logo_preview_lbl = tk.Label(
             top_grid,
             text="Logo",
@@ -1849,6 +2004,7 @@ class BahsGuiApp(BaseWindow):
             fg="#9aa5b4" if HAS_TTKB else "#555555",
             relief=tk.FLAT,
             bd=0,
+            highlightthickness=0,
         )
         self.logo_preview_lbl.grid(row=0, column=1, sticky=NS)
 
@@ -2239,7 +2395,7 @@ class BahsGuiApp(BaseWindow):
         ]
 
         muted_color = "#9aa5b4" if HAS_TTKB else "#666666"
-        preview_bg = "#181b20" if HAS_TTKB else "#f1f5f9"
+        preview_bg = self._get_panel_bg(parent)
 
         for kind, code, color, title, lbl_attr, preview_attr in specs:
             box = ttk.LabelFrame(parent, padding=(10, 5))
@@ -2301,6 +2457,7 @@ class BahsGuiApp(BaseWindow):
                     fg=muted_color,
                     relief=tk.FLAT,
                     bd=0,
+                    highlightthickness=0,
                 )
                 prev_lbl.pack(side=RIGHT, padx=(8, 4))
                 setattr(self, preview_attr, prev_lbl)
