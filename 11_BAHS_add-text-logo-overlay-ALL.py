@@ -50,6 +50,8 @@ FHD_HEIGHT = 1080
 FHD_LOGO_WIDTH = 125
 FHD_LOGO_MARGIN_X = 40
 FHD_LOGO_MARGIN_Y = 36
+FHD_DEFAULT_TOP_FONTSIZE = 64
+FHD_DEFAULT_SUB_FONTSIZE = 58
 
 # Formato REEL (1080x1920 verticale 9:16)
 REEL_WIDTH = 1080
@@ -58,6 +60,8 @@ REEL_LOGO_WIDTH = 98
 REEL_LOGO_MARGIN_X = 36
 REEL_LOGO_MARGIN_Y = 120
 REEL_THREE_QUARTER_Y = 1380
+REEL_DEFAULT_TOP_FONTSIZE = 58
+REEL_DEFAULT_SUB_FONTSIZE = 42
 
 # 1.0 = mantiene solo l'eventuale trasparenza nativa del file logo; < 1.0 aggiunge semitrasparenza extra
 LOGO_OPACITY = 0.70
@@ -67,6 +71,7 @@ DEFAULT_LINE_COLOR = "#00FF66"
 BLOCKS_ANIM_FPS = 30
 
 TEXT_EFFECT_CHOICES = (
+    "a_blocchi",
     "fade",
     "fade_slide_left",
     "slide_left",
@@ -74,11 +79,10 @@ TEXT_EFFECT_CHOICES = (
     "slide_up",
     "slide_down",
     "fade_slide_up",
-    "a_blocchi",
     "static",
 )
-DEFAULT_TITLE_EFFECT = "fade"
-DEFAULT_SUBTITLE_EFFECT = "fade_slide_left"
+DEFAULT_TITLE_EFFECT = "a_blocchi"
+DEFAULT_SUBTITLE_EFFECT = "a_blocchi"
 
 
 def _emit_progress(pct: int) -> None:
@@ -93,6 +97,23 @@ def normalize_text_effect(raw_effect: str | None, fallback: str) -> str:
     if val in TEXT_EFFECT_CHOICES:
         return val
     return fallback
+
+
+def resolve_font_sizes(
+    fmt_slug: str,
+    title_fontsize: int | None = None,
+    subtitle_fontsize: int | None = None,
+) -> tuple[int, int]:
+    if fmt_slug == "REEL":
+        default_top = REEL_DEFAULT_TOP_FONTSIZE
+        default_sub = REEL_DEFAULT_SUB_FONTSIZE
+    else:
+        default_top = FHD_DEFAULT_TOP_FONTSIZE
+        default_sub = FHD_DEFAULT_SUB_FONTSIZE
+
+    top_fs = int(title_fontsize) if title_fontsize and int(title_fontsize) > 0 else default_top
+    sub_fs = int(subtitle_fontsize) if subtitle_fontsize and int(subtitle_fontsize) > 0 else default_sub
+    return top_fs, sub_fs
 
 
 def build_motion_expressions(
@@ -677,6 +698,8 @@ def build_overlay_filter_complex(
     sub_font_path: Path | None = None,
     title_effect: str = DEFAULT_TITLE_EFFECT,
     subtitle_effect: str = DEFAULT_SUBTITLE_EFFECT,
+    top_fontsize: int | None = None,
+    sub_fontsize: int | None = None,
     logo_opacity: float = LOGO_OPACITY,
     pil_anim_input_idx: int | None = None,
     pil_anim_duration_sec: float = 0.0,
@@ -696,13 +719,13 @@ def build_overlay_filter_complex(
     top_font_opt = f":fontfile='{top_fontfile_escaped}'" if top_fontfile_escaped else ""
     sub_font_opt = f":fontfile='{sub_fontfile_escaped}'" if sub_fontfile_escaped else ""
 
+    eff_top_fs, eff_sub_fs = resolve_font_sizes(fmt_slug, top_fontsize, sub_fontsize)
+
     if fmt_slug == "REEL":
         target_w, target_h = REEL_WIDTH, REEL_HEIGHT
         logo_w = REEL_LOGO_WIDTH
         margin_x = REEL_LOGO_MARGIN_X
         logo_margin_y = REEL_LOGO_MARGIN_Y
-        top_fontsize = 58
-        sub_fontsize = 42
         line_h = 3
         line_gap_top = 10
         line_gap_sub = 10
@@ -712,8 +735,8 @@ def build_overlay_filter_complex(
             dynamic_text=dynamic_text,
             top_font_path=top_font_path,
             sub_font_path=sub_font_path,
-            top_fontsize=top_fontsize,
-            sub_fontsize=sub_fontsize,
+            top_fontsize=eff_top_fs,
+            sub_fontsize=eff_sub_fs,
             min_width=240,
             max_width=max_line_w,
             extra_padding=16,
@@ -723,8 +746,6 @@ def build_overlay_filter_complex(
         logo_w = FHD_LOGO_WIDTH
         margin_x = FHD_LOGO_MARGIN_X
         logo_margin_y = FHD_LOGO_MARGIN_Y
-        top_fontsize = 64
-        sub_fontsize = 58
         line_h = 4
         line_gap_top = 8
         line_gap_sub = 10
@@ -734,8 +755,8 @@ def build_overlay_filter_complex(
             dynamic_text=dynamic_text,
             top_font_path=top_font_path,
             sub_font_path=sub_font_path,
-            top_fontsize=top_fontsize,
-            sub_fontsize=sub_fontsize,
+            top_fontsize=eff_top_fs,
+            sub_fontsize=eff_sub_fs,
             min_width=320,
             max_width=max_line_w,
             extra_padding=20,
@@ -772,15 +793,15 @@ def build_overlay_filter_complex(
 
     if fmt_slug == "REEL":
         top_y = REEL_THREE_QUARTER_Y
-        line_y = top_y + top_fontsize + line_gap_top
+        line_y = top_y + eff_top_fs + line_gap_top
         sub_y = line_y + line_h + line_gap_sub
     else:
-        sub_y = max(logo_margin_y, target_h - logo_margin_y - sub_fontsize)
+        sub_y = max(logo_margin_y, target_h - logo_margin_y - eff_sub_fs)
         line_y = max(logo_margin_y, sub_y - line_gap_sub - line_h)
-        top_y = max(logo_margin_y, line_y - line_gap_top - top_fontsize)
+        top_y = max(logo_margin_y, line_y - line_gap_top - eff_top_fs)
 
     top_start_x = -line_w if title_eff in ("slide_left", "fade_slide_left") else target_w + 40
-    top_start_y = -top_fontsize - 20 if title_eff == "slide_down" else target_h + 20
+    top_start_y = -eff_top_fs - 20 if title_eff == "slide_down" else target_h + 20
     top_x_expr, top_y_expr, top_alpha = build_motion_expressions(
         effect=title_eff,
         target_x=text_x,
@@ -793,7 +814,7 @@ def build_overlay_filter_complex(
     )
 
     sub_start_x = -line_w if sub_eff in ("slide_left", "fade_slide_left") else target_w + 40
-    sub_start_y = -sub_fontsize - 20 if sub_eff == "slide_down" else target_h + 20
+    sub_start_y = -eff_sub_fs - 20 if sub_eff == "slide_down" else target_h + 20
     sub_x_expr, sub_y_expr, sub_alpha = build_motion_expressions(
         effect=sub_eff,
         target_x=text_x,
@@ -807,7 +828,7 @@ def build_overlay_filter_complex(
 
     if not skip_top_drawtext:
         filters.append(
-            f"{cur_label}drawtext=text='{escaped_top}'{top_font_opt}:fontcolor=white:fontsize={top_fontsize}:"
+            f"{cur_label}drawtext=text='{escaped_top}'{top_font_opt}:fontcolor=white:fontsize={eff_top_fs}:"
             f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
             f"x='{top_x_expr}':y='{top_y_expr}':alpha='{top_alpha}':enable='between(t\\,0\\,{duration_sec})'[v_top]"
         )
@@ -821,7 +842,7 @@ def build_overlay_filter_complex(
 
     if not skip_sub_drawtext:
         filters.append(
-            f"{cur_label}drawtext=text='{escaped_sub}'{sub_font_opt}:fontcolor=white:fontsize={sub_fontsize}:"
+            f"{cur_label}drawtext=text='{escaped_sub}'{sub_font_opt}:fontcolor=white:fontsize={eff_sub_fs}:"
             f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
             f"x='{sub_x_expr}':y='{sub_y_expr}':alpha='{sub_alpha}':enable='between(t\\,0\\,{duration_sec})'[v_sub]"
         )
@@ -951,6 +972,8 @@ def main() -> None:
     parser.add_argument("--line-color", default=DEFAULT_LINE_COLOR)
     parser.add_argument("--title-effect", default=DEFAULT_TITLE_EFFECT, choices=TEXT_EFFECT_CHOICES)
     parser.add_argument("--subtitle-effect", default=DEFAULT_SUBTITLE_EFFECT, choices=TEXT_EFFECT_CHOICES)
+    parser.add_argument("--title-fontsize", type=int, default=0)
+    parser.add_argument("--subtitle-fontsize", type=int, default=0)
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
 
@@ -967,11 +990,17 @@ def main() -> None:
     line_color = args.line_color or DEFAULT_LINE_COLOR
     title_effect = normalize_text_effect(args.title_effect, DEFAULT_TITLE_EFFECT)
     subtitle_effect = normalize_text_effect(args.subtitle_effect, DEFAULT_SUBTITLE_EFFECT)
+    top_fontsize, sub_fontsize = resolve_font_sizes(
+        fmt_slug,
+        title_fontsize=args.title_fontsize,
+        subtitle_fontsize=args.subtitle_fontsize,
+    )
 
     logger.info(
         f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | top_text='{top_text}' | sottotitolo='{dynamic_text}' | "
         f"formato='{fmt_slug}' | duration={display_sec}s | line_color='{line_color}' | "
-        f"title_effect='{title_effect}' | subtitle_effect='{subtitle_effect}'"
+        f"title_effect='{title_effect}' | subtitle_effect='{subtitle_effect}' | "
+        f"title_fontsize={top_fontsize} | subtitle_fontsize={sub_fontsize}"
     )
 
     ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=True)
@@ -1037,8 +1066,6 @@ def main() -> None:
         if fmt_slug == "REEL":
             margin_x = REEL_LOGO_MARGIN_X
             logo_w = REEL_LOGO_WIDTH
-            top_fontsize = 58
-            sub_fontsize = 42
             line_h = 3
             line_gap_top = 10
             line_gap_sub = 10
@@ -1060,8 +1087,6 @@ def main() -> None:
         else:
             margin_x = FHD_LOGO_MARGIN_X
             logo_w = FHD_LOGO_WIDTH
-            top_fontsize = 64
-            sub_fontsize = 58
             line_h = 4
             line_gap_top = 8
             line_gap_sub = 10
@@ -1139,6 +1164,8 @@ def main() -> None:
             sub_font_path=runtime_sub_font,
             title_effect=title_effect,
             subtitle_effect=subtitle_effect,
+            top_fontsize=top_fontsize,
+            sub_fontsize=sub_fontsize,
             logo_opacity=LOGO_OPACITY,
             pil_anim_input_idx=(2 if has_logo else 1) if pil_pattern else None,
             pil_anim_duration_sec=display_sec if pil_pattern else 0.0,

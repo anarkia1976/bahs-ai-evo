@@ -75,18 +75,20 @@ LINE_COLOR_CHOICES: dict[str, str] = {
 DEFAULT_LINE_COLOR_LABEL = "Verde Neon (#00FF66)"
 
 TEXT_EFFECT_LABELS: dict[str, str] = {
-    "Dissolvenza (default titolo)": "fade",
-    "Scorri da sinistra + Dissolvenza (default sottotitolo)": "fade_slide_left",
+    "A blocchi (stile Canva)": "a_blocchi",
+    "Dissolvenza": "fade",
+    "Scorri da sinistra + Dissolvenza": "fade_slide_left",
     "Scorri da sinistra": "slide_left",
     "Scorri da destra": "slide_right",
     "Scorri dal basso": "slide_up",
     "Scorri dall'alto": "slide_down",
     "Scorri dal basso + Dissolvenza": "fade_slide_up",
-    "A blocchi (stile Canva)": "a_blocchi",
     "Statico (comparsa secca)": "static",
 }
-DEFAULT_TITLE_EFFECT_LABEL = "Dissolvenza (default titolo)"
-DEFAULT_SUBTITLE_EFFECT_LABEL = "Scorri da sinistra + Dissolvenza (default sottotitolo)"
+DEFAULT_TITLE_EFFECT_LABEL = "A blocchi (stile Canva)"
+DEFAULT_SUBTITLE_EFFECT_LABEL = "A blocchi (stile Canva)"
+
+FONT_SIZE_CHOICES = ["Auto", "32", "36", "42", "48", "54", "58", "64", "72", "80", "90"]
 
 TEMP_VIDEO_PATTERNS = (
     "*.part.mp4",
@@ -204,6 +206,11 @@ class BahsGuiApp(BaseWindow):
         self.title_effect_var = tk.StringVar(value=DEFAULT_TITLE_EFFECT_LABEL)
         self.subtitle_effect_var = tk.StringVar(value=DEFAULT_SUBTITLE_EFFECT_LABEL)
 
+        self.fhd_title_fontsize_var = tk.StringVar(value="Auto")
+        self.fhd_subtitle_fontsize_var = tk.StringVar(value="Auto")
+        self.reel_title_fontsize_var = tk.StringVar(value="Auto")
+        self.reel_subtitle_fontsize_var = tk.StringVar(value="Auto")
+
         self.gui_log_file: Path | None = None
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.status_queue: queue.Queue[tuple[str, int | None, int | None, int | None]] = queue.Queue()
@@ -263,6 +270,17 @@ class BahsGuiApp(BaseWindow):
             return cleaned
         return default_code
 
+    def _active_font_size_pair(self, fmt_slug: str) -> tuple[str, str]:
+        if fmt_slug == "REEL":
+            return (
+                self.reel_title_fontsize_var.get().strip(),
+                self.reel_subtitle_fontsize_var.get().strip(),
+            )
+        return (
+            self.fhd_title_fontsize_var.get().strip(),
+            self.fhd_subtitle_fontsize_var.get().strip(),
+        )
+
     def _on_line_color_changed(self) -> None:
         hex_col = self._effective_line_color_hex()
         if hasattr(self, "asset_line_color_lbl"):
@@ -321,6 +339,10 @@ class BahsGuiApp(BaseWindow):
             "line_color": self.line_color_var.get(),
             "title_effect": self.title_effect_var.get(),
             "subtitle_effect": self.subtitle_effect_var.get(),
+            "fhd_title_fontsize": self.fhd_title_fontsize_var.get(),
+            "fhd_subtitle_fontsize": self.fhd_subtitle_fontsize_var.get(),
+            "reel_title_fontsize": self.reel_title_fontsize_var.get(),
+            "reel_subtitle_fontsize": self.reel_subtitle_fontsize_var.get(),
             "icon_style": self.icon_style_var.get(),
         }
 
@@ -366,6 +388,12 @@ class BahsGuiApp(BaseWindow):
                 self.after(50, lambda: self.state("zoomed"))
         except Exception:
             pass
+
+    def _parse_saved_fontsize(self, raw_val: object) -> str | None:
+        val = str(raw_val).strip()
+        if val in FONT_SIZE_CHOICES or (val.isdigit() and 12 <= int(val) <= 240):
+            return val
+        return None
 
     def _load_settings(self) -> None:
         cfg_path = self._settings_file_path()
@@ -425,6 +453,24 @@ class BahsGuiApp(BaseWindow):
                 self.title_effect_var.set(str(data["title_effect"]))
             if "subtitle_effect" in data and str(data["subtitle_effect"]) in TEXT_EFFECT_LABELS:
                 self.subtitle_effect_var.set(str(data["subtitle_effect"]))
+
+            legacy_top_fs = self._parse_saved_fontsize(data.get("title_fontsize"))
+            legacy_sub_fs = self._parse_saved_fontsize(data.get("subtitle_fontsize"))
+
+            fhd_top = self._parse_saved_fontsize(data.get("fhd_title_fontsize")) or legacy_top_fs
+            fhd_sub = self._parse_saved_fontsize(data.get("fhd_subtitle_fontsize")) or legacy_sub_fs
+            reel_top = self._parse_saved_fontsize(data.get("reel_title_fontsize")) or legacy_top_fs
+            reel_sub = self._parse_saved_fontsize(data.get("reel_subtitle_fontsize")) or legacy_sub_fs
+
+            if fhd_top is not None:
+                self.fhd_title_fontsize_var.set(fhd_top)
+            if fhd_sub is not None:
+                self.fhd_subtitle_fontsize_var.set(fhd_sub)
+            if reel_top is not None:
+                self.reel_title_fontsize_var.set(reel_top)
+            if reel_sub is not None:
+                self.reel_subtitle_fontsize_var.set(reel_sub)
+
             if "icon_style" in data and str(data["icon_style"]) in ICON_STYLE_CHOICES:
                 self.icon_style_var.set(str(data["icon_style"]))
         except Exception as exc:
@@ -2356,7 +2402,7 @@ class BahsGuiApp(BaseWindow):
             "11",
             "#06b6d4",
             "Testo + Logo",
-            "Durata banner e animazioni separate di entrata/uscita per Titolo e Sottotitolo",
+            "Durata banner, dimensioni font separate (1080P / REEL) e animazioni",
         )
         overlay_ctrls_top = ttk.Frame(overlay_box)
         overlay_ctrls_top.pack(fill=X, padx=(38, 0))
@@ -2382,8 +2428,43 @@ class BahsGuiApp(BaseWindow):
             width=36,
         ).pack(side=LEFT, padx=(4, 0), fill=X, expand=True)
 
+        overlay_ctrls_fhd = ttk.Frame(overlay_box)
+        overlay_ctrls_fhd.pack(fill=X, padx=(38, 0), pady=(5, 0))
+        ttk.Label(overlay_ctrls_fhd, text="1080P Titolo:").pack(side=LEFT)
+        ttk.Combobox(
+            overlay_ctrls_fhd,
+            textvariable=self.fhd_title_fontsize_var,
+            values=FONT_SIZE_CHOICES,
+            width=6,
+        ).pack(side=LEFT, padx=(4, 10))
+        ttk.Label(overlay_ctrls_fhd, text="1080P Sott.:").pack(side=LEFT)
+        ttk.Combobox(
+            overlay_ctrls_fhd,
+            textvariable=self.fhd_subtitle_fontsize_var,
+            values=FONT_SIZE_CHOICES,
+            width=6,
+        ).pack(side=LEFT, padx=(4, 0))
+
+        overlay_ctrls_reel = ttk.Frame(overlay_box)
+        overlay_ctrls_reel.pack(fill=X, padx=(38, 0), pady=(4, 0))
+        ttk.Label(overlay_ctrls_reel, text="REEL Titolo:").pack(side=LEFT)
+        ttk.Combobox(
+            overlay_ctrls_reel,
+            textvariable=self.reel_title_fontsize_var,
+            values=FONT_SIZE_CHOICES,
+            width=6,
+        ).pack(side=LEFT, padx=(4, 10))
+        ttk.Label(overlay_ctrls_reel, text="REEL Sott.:").pack(side=LEFT)
+        ttk.Combobox(
+            overlay_ctrls_reel,
+            textvariable=self.reel_subtitle_fontsize_var,
+            values=FONT_SIZE_CHOICES,
+            width=6,
+        ).pack(side=LEFT, padx=(4, 0))
+
         self._add_param_guide(overlay_box, [
-            ("Default / A blocchi", "Dissolvenza, scorrimento o effetto 'A blocchi' (blocco bianco stile Canva)", "def. 15.0s"),
+            ("Font 1080P / REEL", "Auto = default formato (1080P: 64/58, REEL: 58/42)", "Auto, 12-240"),
+            ("Effetto testo", "Default: A blocchi (stile Canva); disponibili dissolvenze, scorrimento o statico", "def. 15.0s"),
         ])
 
     def _build_assets_tab(self, parent: ttk.Frame) -> None:
@@ -2628,14 +2709,19 @@ class BahsGuiApp(BaseWindow):
             if self.no_fade_var.get():
                 cmd.append("--no-fade")
         elif script_name == "11_BAHS_add-text-logo-overlay-ALL.py":
-            title_eff = self._effective_text_effect(self.title_effect_var.get(), "fade")
-            sub_eff = self._effective_text_effect(self.subtitle_effect_var.get(), "fade_slide_left")
+            title_eff = self._effective_text_effect(self.title_effect_var.get(), "a_blocchi")
+            sub_eff = self._effective_text_effect(self.subtitle_effect_var.get(), "a_blocchi")
             cmd.extend([
                 "--duration", self.duration_var.get().strip() or "15.0",
                 "--line-color", self._effective_line_color_hex(),
                 "--title-effect", title_eff,
                 "--subtitle-effect", sub_eff,
             ])
+            t_fs, s_fs = self._active_font_size_pair(fmt)
+            if t_fs.isdigit() and int(t_fs) > 0:
+                cmd.extend(["--title-fontsize", str(int(t_fs))])
+            if s_fs.isdigit() and int(s_fs) > 0:
+                cmd.extend(["--subtitle-fontsize", str(int(s_fs))])
 
         if auto:
             cmd.append("--auto")
