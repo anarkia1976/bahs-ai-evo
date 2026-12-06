@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import shutil
 import logging
@@ -26,15 +27,18 @@ from bahs_core import (
 )
 
 SCRIPT_NAME = "06_BAHS_merge-clips-ALL"
-FADE_DURATION = 0.5
-FLASH_DURATION = 0.12
-FLASH_XFADE_DURATION = 0.18
+FADE_DURATION = 1.15
+FLASH_DURATION = 0.14
+FLASH_XFADE_DURATION = 1.15
 MAX_LINE_WIDTH = 80
 
-SUPPORTED_TRANSITIONS = (
+WIKI_XFADE_TRANSITIONS: tuple[str, ...] = (
     "fade",
     "fadeblack",
     "fadewhite",
+    "fadegrays",
+    "dissolve",
+    "pixelize",
     "slideleft",
     "slideright",
     "slideup",
@@ -43,25 +47,97 @@ SUPPORTED_TRANSITIONS = (
     "wiperight",
     "wipeup",
     "wipedown",
+    "wipetl",
+    "wipetr",
+    "wipebl",
+    "wipebr",
     "smoothleft",
     "smoothright",
+    "smoothup",
+    "smoothdown",
     "circlecrop",
     "rectcrop",
-    "zoomin",
+    "circleopen",
+    "circleclose",
+    "horzopen",
+    "horzclose",
+    "vertopen",
+    "vertclose",
     "diagtl",
     "diagtr",
+    "diagbl",
+    "diagbr",
+    "hlslice",
+    "hrslice",
+    "vuslice",
+    "vdslice",
+    "squeezeh",
+    "squeezev",
     "radial",
+    "distance",
+    "hblur",
+    "coverleft",
+    "coverright",
+    "coverup",
+    "coverdown",
+    "revealleft",
+    "revealright",
+    "revealup",
+    "revealdown",
+)
+
+SUPPORTED_TRANSITIONS: tuple[str, ...] = WIKI_XFADE_TRANSITIONS + (
     "cycle_mix",
     "basket_flash",
 )
 
-CYCLE_MIX_LIST = (
+CYCLE_MIX_LIST: tuple[str, ...] = (
     "slideleft",
     "wipeleft",
     "smoothleft",
     "zoomin",
     "slideright",
+    "circleopen",
+    "dissolve",
 )
+
+
+def query_available_xfade_transitions() -> set[str]:
+    """Interroga `ffmpeg -h filter=xfade` per restituire i nomi transizione supportati."""
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-h", "filter=xfade"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        text = proc.stdout or ""
+        found: set[str] = set()
+        for line in text.splitlines():
+            m = re.match(r"^\s*([a-z0-9_]+)\s+\d+\s+\(", line.strip(), flags=re.IGNORECASE)
+            if m:
+                found.add(m.group(1).strip().lower())
+        if found:
+            return found
+    except Exception:
+        pass
+    return set(WIKI_XFADE_TRANSITIONS)
+
+
+def resolve_xfade_transition_name(requested: str, available: set[str], logger: logging.Logger | None = None) -> str:
+    tr = (requested or "fade").strip().lower()
+    if tr == "zoomin" and "zoomin" not in available:
+        fallback = "circleopen" if "circleopen" in available else "fade"
+        if logger:
+            logger.warning(f"[{SCRIPT_NAME}] Transizione '{tr}' non presente in questa build FFmpeg; uso '{fallback}'.")
+        return fallback
+    if tr in available:
+        return tr
+    if logger:
+        logger.warning(f"[{SCRIPT_NAME}] Transizione '{tr}' non supportata dalla build FFmpeg; uso 'fade'.")
+    return "fade" if "fade" in available else next(iter(available), "fade")
 
 
 def _emit_progress(pct: int) -> None:
@@ -150,11 +226,6 @@ def normalize_clip(
     vf = "fps=30,format=yuv420p"
     af = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
 
-    if use_fade and use_flash and not is_last and safe_dur > 0.25:
-        flash_d = min(FLASH_DURATION, safe_dur * 0.35)
-        st_flash = max(0.0, safe_dur - flash_d)
-        vf += f",fade=t=out:st={st_flash:.3f}:d={flash_d:.3f}:color=white"
-
     if use_fade and is_first and fade_d > 0.05:
         vf += f",fade=t=in:st=0:d={fade_d:.3f}"
         af += f",afade=t=in:st=0:d={fade_d:.3f}"
@@ -223,7 +294,7 @@ def main() -> None:
     parser.add_argument("--sottotitolo", default="CAMPIONATO - TEAM vs TEAM")
     parser.add_argument("--formato", default="1080P")
     parser.add_argument("--transition", default="fade", choices=SUPPORTED_TRANSITIONS)
-    parser.add_argument("--flash", action="store_true", help="Aggiunge flash bianco rapido a fine clip su qualsiasi transizione")
+    parser.add_argument("--flash", action="store_true", help="Aggiunge flash bianco rapido sul punto di transizione")
     parser.add_argument("--no-fade", action="store_true")
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
@@ -267,6 +338,9 @@ def main() -> None:
         print(f"{RED}[X] [{SCRIPT_NAME}] FFmpeg o FFprobe non trovati nel PATH.{RESET}", file=sys.stderr)
         logger.error(f"[{SCRIPT_NAME}] FFmpeg o FFprobe non trovati nel PATH.")
         sys.exit(1)
+
+    available_xfade = query_available_xfade_transitions()
+    logger.info(f"[{SCRIPT_NAME}] Transizioni xfade rilevate in FFmpeg: {len(available_xfade)}")
 
     azione = gestione_file_esistente(out_file, args.auto, logger)
     if azione == "abort":
@@ -387,24 +461,44 @@ def main() -> None:
                 for i in range(len(norm_items) - 1):
                     nxt_dur = norm_items[i + 1]["duration"]
                     if transition_name == "cycle_mix":
-                        tr_step = CYCLE_MIX_LIST[i % len(CYCLE_MIX_LIST)]
-                        base_d = FLASH_XFADE_DURATION if use_flash else FADE_DURATION
+                        raw_tr = CYCLE_MIX_LIST[i % len(CYCLE_MIX_LIST)]
+                        tr_step = resolve_xfade_transition_name(raw_tr, available_xfade, logger)
+                        base_d = FADE_DURATION
                     elif transition_name == "basket_flash":
-                        tr_step = "fade"
-                        base_d = FLASH_XFADE_DURATION
+                        tr_step = resolve_xfade_transition_name("fade", available_xfade, logger)
+                        base_d = 0.55
                     else:
-                        tr_step = transition_name
-                        base_d = FLASH_XFADE_DURATION if use_flash else FADE_DURATION
+                        tr_step = resolve_xfade_transition_name(transition_name, available_xfade, logger)
+                        base_d = FADE_DURATION
 
                     fade_d = min(base_d, cur_dur * 0.45, nxt_dur * 0.45)
                     offset = max(0.0, cur_dur - fade_d)
                     v1 = "[vt0]" if i == 0 else f"[v{i}]"
                     v2 = f"[vt{i + 1}]"
-                    vo = f"[v{i + 1}]" if i < len(norm_items) - 2 else "[vout]"
+                    is_last_step = i == len(norm_items) - 2
+                    vo_raw = f"[vraw{i + 1}]"
+                    vo = "[vout]" if is_last_step else f"[v{i + 1}]"
                     a1 = f"[{i}:a]" if i == 0 else f"[a{i}]"
                     a2 = f"[{i + 1}:a]"
                     ao = f"[a{i + 1}]" if i < len(norm_items) - 2 else "[aout]"
-                    fc_parts.append(f"{v1}{v2}xfade=transition={tr_step}:duration={fade_d:.3f}:offset={offset:.3f}{vo}")
+
+                    fc_parts.append(f"{v1}{v2}xfade=transition={tr_step}:duration={fade_d:.3f}:offset={offset:.3f}{vo_raw}")
+                    if use_flash and fade_d > 0.04:
+                        # Impulso luminoso breve centrato nel punto di stacco della transizione
+                        pulse_dur = min(FLASH_DURATION, fade_d * 0.45)
+                        flash_start = offset + (fade_d - pulse_dur) * 0.50
+                        flash_end = flash_start + pulse_dur
+                        soft_start = max(offset, flash_start - pulse_dur * 0.45)
+                        soft_end = min(offset + fade_d, flash_end + pulse_dur * 0.45)
+                        fc_parts.append(
+                            f"{vo_raw}"
+                            f"drawbox=x=0:y=0:w=iw:h=ih:color=white@0.45:t=fill:enable='between(t,{soft_start:.3f},{soft_end:.3f})',"
+                            f"drawbox=x=0:y=0:w=iw:h=ih:color=white@0.90:t=fill:enable='between(t,{flash_start:.3f},{flash_end:.3f})'"
+                            f"{vo}"
+                        )
+                    else:
+                        fc_parts.append(f"{vo_raw}null{vo}")
+
                     fc_parts.append(f"{a1}{a2}acrossfade=d={fade_d:.3f}{ao}")
                     cur_dur = offset + nxt_dur
 
