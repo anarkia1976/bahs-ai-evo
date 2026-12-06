@@ -10,6 +10,7 @@ import threading
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from urllib.request import Request, urlopen
 
 import cv2
 import numpy as np
@@ -44,8 +45,14 @@ TARGET_H = 1920
 ASPECT_RATIO = TARGET_W / TARGET_H
 MAX_LINE_WIDTH = 80
 
+YOLO_MODEL_CHOICES = (
+    "yolo26n.pt",
+    "yolo26s.pt",
+    "yolo26m.pt",
+    "yolo26l.pt",
+    "yolo26x.pt",
+)
 DEFAULT_MODEL = "yolo26x.pt"
-FALLBACK_DOWNLOAD_MODEL = "yolo11x.pt"
 DEFAULT_DEVICE = "auto"
 DEFAULT_CONF = 0.40
 DEFAULT_ALPHA = 0.10
@@ -57,6 +64,12 @@ DEFAULT_AFTER = 3.0
 BALL_CLASS_ID = 32
 PERSON_CLASS_ID = 0
 
+ULTRALYTICS_RELEASE_URLS = (
+    "https://github.com/ultralytics/assets/releases/download/v8.3.0/{asset}",
+    "https://github.com/ultralytics/assets/releases/download/v8.2.0/{asset}",
+    "https://github.com/ultralytics/assets/releases/download/v0.0.0/{asset}",
+)
+
 os.environ.setdefault("YOLO_VERBOSE", "False")
 
 _MODEL_LOCK = threading.Lock()
@@ -66,6 +79,20 @@ _LOADED_MODELS: dict[tuple[str, str], object] = {}
 def _emit_progress(pct: int) -> None:
     clamped = max(0, min(100, int(pct)))
     print(f"[PROGRESS] {clamped}%", flush=True)
+
+
+def normalize_yolo_model_name(model_arg: str | None) -> str:
+    raw = (model_arg or "").strip()
+    if not raw:
+        return DEFAULT_MODEL
+    base_name = Path(raw).name.strip().lower()
+    if not base_name.endswith(".pt"):
+        base_name = f"{base_name}.pt"
+    if base_name not in YOLO_MODEL_CHOICES:
+        raise ValueError(
+            f"Modello non valido '{model_arg}'. Scegli uno tra: {', '.join(YOLO_MODEL_CHOICES)}"
+        )
+    return base_name
 
 
 def format_clip_label(clip_path: Path) -> str:
@@ -89,15 +116,47 @@ def parse_imgsz_arg(val: str | int | None, fallback: int = DEFAULT_IMGSZ) -> int
         return fallback
 
 
+def _download_from_github_direct(asset_name: str, staged_file: Path, logger: logging.Logger) -> bool:
+    for url_tpl in ULTRALYTICS_RELEASE_URLS:
+        url = url_tpl.format(asset=asset_name)
+        try:
+            req = Request(url, headers={"User-Agent": "BAHS-YOLO-Downloader/1.0"})
+            with urlopen(req, timeout=120) as resp:
+                if getattr(resp, "status", 200) not in (200, None):
+                    continue
+                with open(staged_file, "wb") as f_out:
+                    shutil.copyfileobj(resp, f_out, length=1024 * 1024)
+            if staged_file.is_file() and staged_file.stat().st_size > 1024 * 100:
+                logger.info(f"[{SCRIPT_NAME}] Scaricato '{asset_name}' direttamente da GitHub ({url}).")
+                return True
+        except Exception as exc:
+            logger.debug(f"[{SCRIPT_NAME}] Tentativo GitHub '{url}' fallito: {exc}")
+            cleanup_temp_paths([staged_file], logger)
+    return False
+
+
 def _download_single_weight(asset_name: str, dest_path: Path, tmp_dir: Path, logger: logging.Logger) -> bool:
     tmp_dir.mkdir(parents=True, exist_ok=True)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
+    staged_file = tmp_dir / f"{asset_name}.{os.getpid()}.{threading.get_ident()}.part"
+    cleanup_temp_paths([staged_file], logger)
+
+    if _download_from_github_direct(asset_name, staged_file, logger):
+        try:
+            os.replace(staged_file, dest_path)
+            logger.info(
+                f"[{SCRIPT_NAME}] Modello installato in '{dest_path}' "
+                f"({dest_path.stat().st_size / (1024 * 1024):.1f} MB)."
+            )
+            return True
+        except Exception as exc:
+            logger.warning(f"[{SCRIPT_NAME}] Spostamento file scaricato fallito per '{asset_name}': {exc}")
+            cleanup_temp_paths([staged_file], logger)
+
     dl_work_dir = tmp_dir / f"dl_{os.getpid()}_{threading.get_ident()}"
     dl_work_dir.mkdir(parents=True, exist_ok=True)
-    staged_file = tmp_dir / f"{asset_name}.{os.getpid()}.part"
     prev_cwd = Path.cwd()
-
     try:
         from ultralytics.utils.downloads import attempt_download_asset  # type: ignore
 
@@ -123,7 +182,10 @@ def _download_single_weight(asset_name: str, dest_path: Path, tmp_dir: Path, log
             return False
 
         os.replace(staged_file, dest_path)
-        logger.info(f"[{SCRIPT_NAME}] Modello scaricato in '{dest_path}' ({dest_path.stat().st_size / (1024 * 1024):.1f} MB).")
+        logger.info(
+            f"[{SCRIPT_NAME}] Modello scaricato via Ultralytics in '{dest_path}' "
+            f"({dest_path.stat().st_size / (1024 * 1024):.1f} MB)."
+        )
         return True
     except Exception as exc:
         logger.warning(f"[{SCRIPT_NAME}] Download fallito per '{asset_name}': {exc}")
@@ -137,28 +199,23 @@ def _download_single_weight(asset_name: str, dest_path: Path, tmp_dir: Path, log
         cleanup_temp_paths([staged_file, dl_work_dir], logger)
 
 
-def scarica_modello_yolo(model_arg: str, model_dir: Path, tmp_dir: Path, logger: logging.Logger) -> Path | None:
-    raw_name = Path(model_arg).name.strip() or DEFAULT_MODEL
-    if not Path(raw_name).suffix:
-        raw_name = f"{raw_name}.pt"
+def scarica_modello_yolo(model_name: str, model_dir: Path, tmp_dir: Path, logger: logging.Logger) -> Path | None:
+    clean_name = normalize_yolo_model_name(model_name)
+    target_path = model_dir / clean_name
 
-    target_path = model_dir / raw_name
-    candidates: list[str] = [raw_name]
-    if raw_name.lower() != FALLBACK_DOWNLOAD_MODEL.lower():
-        candidates.append(FALLBACK_DOWNLOAD_MODEL)
+    print(
+        f"[{SCRIPT_NAME}] Modello '{clean_name}' non trovato in 'EXTRA/MODEL/': "
+        f"download diretto dal GitHub Ultralytics in corso...",
+        flush=True,
+    )
+    logger.info(
+        f"[{SCRIPT_NAME}] Modello '{clean_name}' assente in '{model_dir}': "
+        f"avvio download diretto da GitHub Ultralytics."
+    )
 
-    print(f"[{SCRIPT_NAME}] Modello '{raw_name}' non trovato in 'EXTRA/MODEL/': avvio download...", flush=True)
-    logger.info(f"[{SCRIPT_NAME}] Modello '{raw_name}' assente in '{model_dir}': tentativo download ({candidates}).")
-
-    for cand_name in candidates:
-        dest = target_path if cand_name == raw_name else (model_dir / cand_name)
-        if cand_name != raw_name:
-            print(f"[{SCRIPT_NAME}] Ripiego sul download del modello '{cand_name}' in 'EXTRA/MODEL/'...", flush=True)
-            logger.info(f"[{SCRIPT_NAME}] Fallback download su '{cand_name}' -> '{dest}'.")
-
-        if _download_single_weight(cand_name, dest, tmp_dir, logger) and dest.is_file() and dest.stat().st_size > 0:
-            print(f"[{SCRIPT_NAME}] Modello pronto in 'EXTRA/MODEL/{dest.name}'.", flush=True)
-            return dest.resolve()
+    if _download_single_weight(clean_name, target_path, tmp_dir, logger) and target_path.is_file() and target_path.stat().st_size > 0:
+        print(f"[{SCRIPT_NAME}] Modello '{clean_name}' scaricato e pronto in 'EXTRA/MODEL/'.", flush=True)
+        return target_path.resolve()
 
     return None
 
@@ -170,25 +227,14 @@ def trova_modello_yolo(
     logger: logging.Logger,
     auto_download: bool = True,
 ) -> Path | None:
-    cand = Path(model_arg)
-    if cand.is_file():
-        return cand.resolve()
-
-    in_model_dir = model_dir / model_arg
+    clean_name = normalize_yolo_model_name(model_arg)
+    in_model_dir = model_dir / clean_name
     if in_model_dir.is_file() and in_model_dir.stat().st_size > 0:
+        logger.info(f"[{SCRIPT_NAME}] Modello '{clean_name}' trovato in '{in_model_dir}'.")
         return in_model_dir.resolve()
 
-    if model_dir.is_dir():
-        found = sorted([
-            p for p in model_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in MODEL_EXTS and p.stat().st_size > 0
-        ])
-        if found:
-            logger.info(f"[{SCRIPT_NAME}] Modello '{model_arg}' non trovato direttamente: uso '{found[0].name}' da EXTRA/MODEL/.")
-            return found[0].resolve()
-
     if auto_download:
-        return scarica_modello_yolo(model_arg, model_dir, tmp_dir, logger)
+        return scarica_modello_yolo(clean_name, model_dir, tmp_dir, logger)
 
     return None
 
@@ -598,7 +644,7 @@ def main() -> None:
     parser.add_argument("--tipo", default="HIGHLIGHTS")
     parser.add_argument("--sottotitolo", default="CAMPIONATO - TEAM vs TEAM")
     parser.add_argument("--formato", default="REEL")
-    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--model", choices=list(YOLO_MODEL_CHOICES), default=DEFAULT_MODEL)
     parser.add_argument("--device", default=DEFAULT_DEVICE)
     parser.add_argument("--conf", type=float, default=DEFAULT_CONF)
     parser.add_argument("--alpha", type=float, default=DEFAULT_ALPHA)
@@ -606,9 +652,14 @@ def main() -> None:
     parser.add_argument("--imgsz", default=str(DEFAULT_IMGSZ))
     parser.add_argument("--before", type=float, default=DEFAULT_BEFORE)
     parser.add_argument("--after", type=float, default=DEFAULT_AFTER)
-    parser.add_argument("--no-download", action="store_true", help="Non scarica il modello se assente in EXTRA/MODEL/")
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
+
+    try:
+        chosen_model = normalize_yolo_model_name(args.model)
+    except ValueError as exc:
+        print(f"[ERRORE] [{SCRIPT_NAME}] {exc}", file=sys.stderr)
+        sys.exit(1)
 
     base_dir = Path(args.base_dir).resolve()
     dirs = ensure_project_dirs(base_dir, include_model_dir=True)
@@ -622,7 +673,7 @@ def main() -> None:
 
     logger.info(
         f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | formato='{fmt_slug}' | "
-        f"model='{args.model}' | device='{gpu_info['primary_device']}' | conf={args.conf} | "
+        f"model='{chosen_model}' | device='{gpu_info['primary_device']}' | conf={args.conf} | "
         f"alpha={args.alpha} | gap_frames={args.gap_frames} | imgsz={imgsz_val} | "
         f"before={args.before} | after={args.after} | auto={args.auto}"
     )
@@ -635,16 +686,16 @@ def main() -> None:
         sys.exit(1)
 
     model_path = trova_modello_yolo(
-        args.model,
+        chosen_model,
         dirs["model"],
         dirs["tmp"],
         logger,
-        auto_download=not args.no_download,
+        auto_download=True,
     )
     if not model_path or not model_path.is_file():
         plain_err = (
-            f"[ERRORE] [{SCRIPT_NAME}] Modello YOLO '{args.model}' non disponibile in 'EXTRA/MODEL/' "
-            f"({', '.join(MODEL_EXTS)})."
+            f"[ERRORE] [{SCRIPT_NAME}] Impossibile reperire o scaricare il modello '{chosen_model}' "
+            f"in 'EXTRA/MODEL/'."
         )
         print(plain_err, file=sys.stderr)
         logger.error(plain_err)

@@ -53,6 +53,23 @@ from bahs_core import (
 DEFAULT_ICON_PACK = "lucide"
 ICON_STYLE_CHOICES = ["Lineare", "Pieno", "Basket"]
 
+YOLO_MODEL_CHOICES = [
+    "yolo26n.pt",
+    "yolo26s.pt",
+    "yolo26m.pt",
+    "yolo26l.pt",
+    "yolo26x.pt",
+]
+DEFAULT_YOLO_MODEL = "yolo26x.pt"
+
+
+def _sanitize_yolo_model_choice(raw_val: object) -> str:
+    cleaned = str(raw_val or "").strip().lower()
+    if cleaned and not cleaned.endswith(".pt"):
+        cleaned = f"{cleaned}.pt"
+    return cleaned if cleaned in YOLO_MODEL_CHOICES else DEFAULT_YOLO_MODEL
+
+
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 MUSIC_EXTS = {".mp3", ".wav", ".aac", ".m4a", ".ogg", ".flac"}
 
@@ -192,7 +209,7 @@ class BahsGuiApp(BaseWindow):
         self.ts_speed_var = tk.StringVar(value="1.0")
         self.before_var = tk.StringVar(value="3.0")
         self.after_var = tk.StringVar(value="3.0")
-        self.model_var = tk.StringVar(value="yolo26x.pt")
+        self.model_var = tk.StringVar(value=DEFAULT_YOLO_MODEL)
         self.device_var = tk.StringVar(value="auto")
         self.conf_var = tk.StringVar(value="0.40")
         self.alpha_var = tk.StringVar(value="0.10")
@@ -326,7 +343,7 @@ class BahsGuiApp(BaseWindow):
             "ts_speed": self.ts_speed_var.get(),
             "before": self.before_var.get(),
             "after": self.after_var.get(),
-            "model": self.model_var.get(),
+            "model": _sanitize_yolo_model_choice(self.model_var.get()),
             "device": self.device_var.get(),
             "conf": self.conf_var.get(),
             "alpha": self.alpha_var.get(),
@@ -428,7 +445,7 @@ class BahsGuiApp(BaseWindow):
             if "after" in data:
                 self.after_var.set(str(data["after"]))
             if "model" in data:
-                self.model_var.set(str(data["model"]))
+                self.model_var.set(_sanitize_yolo_model_choice(data["model"]))
             if "device" in data:
                 self.device_var.set(str(data["device"]))
             if "conf" in data:
@@ -2320,12 +2337,24 @@ class BahsGuiApp(BaseWindow):
             "05",
             "#a855f7",
             "Converti REEL (YOLO)",
-            "Modello, dispositivo, soglie, risoluzione inferenza e smoothing per il crop dinamico 9:16",
+            "Modello obbligatorio da menu a tendina, dispositivo, soglie, risoluzione inferenza e smoothing per il crop dinamico 9:16",
         )
         yolo_ctrls = ttk.Frame(yolo_box)
         yolo_ctrls.pack(fill=X, padx=(38, 0))
         ttk.Label(yolo_ctrls, text="Modello:").pack(side=LEFT)
-        ttk.Entry(yolo_ctrls, textvariable=self.model_var, width=13).pack(side=LEFT, padx=(4, 10))
+        self.model_var.set(_sanitize_yolo_model_choice(self.model_var.get()))
+        model_combo = ttk.Combobox(
+            yolo_ctrls,
+            textvariable=self.model_var,
+            values=YOLO_MODEL_CHOICES,
+            state="readonly",
+            width=12,
+        )
+        model_combo.pack(side=LEFT, padx=(4, 10))
+        model_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: self.model_var.set(_sanitize_yolo_model_choice(self.model_var.get())),
+        )
         ttk.Label(yolo_ctrls, text="Device:").pack(side=LEFT)
         ttk.Entry(yolo_ctrls, textvariable=self.device_var, width=8).pack(side=LEFT, padx=(4, 10))
         ttk.Label(yolo_ctrls, text="Conf:").pack(side=LEFT)
@@ -2342,7 +2371,7 @@ class BahsGuiApp(BaseWindow):
             width=7,
         ).pack(side=LEFT, padx=(4, 0))
         self._add_param_guide(yolo_box, [
-            ("Modello / Device", "Pesi YOLO in EXTRA/MODEL/ (.pt, .onnx, .engine, def. yolo26x.pt) e dispositivo inferenza", "auto, cpu, cuda:0, 0"),
+            ("Modello / Device", "Selezione obbligatoria da menu (se assente in EXTRA/MODEL/ viene scaricato da GitHub Ultralytics)", "yolo26n.pt .. yolo26x.pt"),
             ("Conf / Alpha / Gap", "Confidenza pallone (0.01-1.0, def. 0.40), fluidità camera (0.05-1.0, def. 0.10), frame interpolati (>= 1, def. 60)", "default: 0.40 / 0.10 / 60"),
             ("Imgsz", "Risoluzione inferenza YOLO per il rilevamento del pallone", "320 - 1920 o 'auto' (def. 1280)"),
         ])
@@ -2691,8 +2720,10 @@ class BahsGuiApp(BaseWindow):
         elif script_name == "04_BAHS_split-original-ALL.py":
             cmd.extend(["--before", self.before_var.get().strip() or "3.0", "--after", self.after_var.get().strip() or "3.0"])
         elif script_name == "05_BAHS_convert-clips-REEL.py":
+            chosen_model = _sanitize_yolo_model_choice(self.model_var.get())
+            self.model_var.set(chosen_model)
             cmd.extend([
-                "--model", self.model_var.get().strip() or "yolo26x.pt",
+                "--model", chosen_model,
                 "--device", self.device_var.get().strip() or "auto",
                 "--conf", self.conf_var.get().strip() or "0.40",
                 "--alpha", self.alpha_var.get().strip() or "0.10",
@@ -2977,6 +3008,9 @@ class BahsGuiApp(BaseWindow):
         if self.worker_thread and self.worker_thread.is_alive():
             messagebox.showwarning("Elaborazione in corso", "Attendi o interrompi l'esecuzione corrente prima di avviare un nuovo comando.")
             return
+
+        chosen_model = _sanitize_yolo_model_choice(self.model_var.get())
+        self.model_var.set(chosen_model)
 
         self._save_settings()
         base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
