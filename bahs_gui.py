@@ -2675,9 +2675,21 @@ class BahsGuiApp(BaseWindow):
             width=7,
         ).pack(side=LEFT, padx=(4, 0))
         self._add_param_guide(yolo_box, [
-            ("Modello / Device", "Selezione obbligatoria da menu (se assente in EXTRA/MODEL/ viene scaricato da GitHub Ultralytics)", "yolo26n.pt .. yolo26x.pt"),
-            ("Conf / Alpha / Gap", "Confidenza pallone (0.01-1.0, def. 0.40), fluidità camera (0.05-1.0, def. 0.10), frame interpolati (>= 1, def. 60)", "default: 0.40 / 0.10 / 60"),
-            ("Imgsz", "Risoluzione inferenza YOLO per il rilevamento del pallone", "320 - 1920 o 'auto' (def. 1280)"),
+            (
+                "Modello / Device",
+                "Più grande il modello (n→x): +precisione, +tempi e VRAM; device (auto/cuda/cpu) sceglie GPU/CPU (scarica da GitHub se manca in EXTRA/MODEL/)",
+                "yolo26n..x.pt | auto/cuda/cpu",
+            ),
+            (
+                "Conf / Alpha / Gap",
+                "+Conf: -falsi positivi, +buchi; +Alpha: camera +reattiva, -fluida; +Gap: copre buchi +lunghi, interpolazione -precisa",
+                "Conf 0.01-1.0 (0.40) | Alpha 0.05-1.0 (0.10) | Gap >=1 (60)",
+            ),
+            (
+                "Imgsz",
+                "Più alto: rileva meglio palloni lontani/piccoli, ma più lento e pesante; più basso: più veloce, meno preciso",
+                "320-1920 o auto (def. 1280)",
+            ),
         ])
 
         merge_box = ttk.LabelFrame(grid_wrap, padding=8)
