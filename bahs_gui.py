@@ -38,6 +38,7 @@ except ImportError:
 from bahs_core import (
     DEFAULT_FORMAT,
     DEFAULT_SUB_TEXT,
+    DEFAULT_SUMMARY_TEXT,
     DEFAULT_TOP_TEXT,
     FONT_EXTS,
     LOGO_EXTS,
@@ -104,8 +105,9 @@ TEXT_EFFECT_LABELS: dict[str, str] = {
 }
 DEFAULT_TITLE_EFFECT_LABEL = "A blocchi (stile Canva)"
 DEFAULT_SUBTITLE_EFFECT_LABEL = "A blocchi (stile Canva)"
+DEFAULT_SUMMARY_EFFECT_LABEL = "A blocchi (stile Canva)"
 
-FONT_SIZE_CHOICES = ["Auto", "32", "36", "42", "48", "54", "58", "64", "72", "80", "90"]
+FONT_SIZE_CHOICES = ["Auto", "28", "32", "36", "38", "42", "44", "48", "54", "58", "64", "72", "80", "90"]
 
 TEMP_VIDEO_PATTERNS = (
     "*.part.mp4",
@@ -116,6 +118,7 @@ TEMP_VIDEO_PATTERNS = (
     "font_*.ttc",
     "font_title_*",
     "font_sub_title_*",
+    "font_summary_*",
 )
 
 WIKI_XFADE_CHOICES: list[str] = [
@@ -194,7 +197,7 @@ ALL_STEP_SCRIPTS = [
     ("05_BAHS_convert-clips-REEL.py", "05", "#a855f7", "Converti REEL (YOLO)", "Inquadratura dinamica 9:16 con tracking AI", False),
     ("06_BAHS_merge-clips-ALL.py", "06", "#10b981", "Unisci Clip", "Monta le clip in sequenza con transizioni", False),
     ("07_BAHS_add-music-overlay-ALL.py", "07", "#ec4899", "Mix Musica", "Aggiungi traccia audio e bilancia i volumi", False),
-    ("11_BAHS_add-text-logo-overlay-ALL.py", "11", "#06b6d4", "Testo + Logo", "Applica titolo, sottotitolo e logo in uscita", False),
+    ("11_BAHS_add-text-logo-overlay-ALL.py", "11", "#06b6d4", "Testo + Logo", "Applica titolo, sottotitolo, sommario e logo in uscita", False),
 ]
 
 STATUS_STYLES = {
@@ -299,7 +302,6 @@ class TransitionPreviewBox(ttk.Frame):
         da = ImageDraw.Draw(img_a)
         db = ImageDraw.Draw(img_b)
 
-        # Griglia leggera per rendere visibili slide, wipe, zoom e slice
         for x in range(16, self.w, 24):
             da.line([(x, 0), (x, self.h)], fill=(59, 130, 246), width=1)
             db.line([(x, 0), (x, self.h)], fill=(251, 146, 60), width=1)
@@ -348,7 +350,7 @@ class TransitionPreviewBox(ttk.Frame):
             if eff == "revealright":
                 out.paste(img_b.crop((self.w - dx, 0, self.w, self.h)), (self.w - dx, 0))
             else:
-                out.paste(img_b.crop((self.w - dx, 0, self.w, self.h)), (0, 0))
+                out.paste(img_b.crop((0, 0, dx, self.h)), (0, 0))
         elif eff in ("slideup", "coverup", "revealup", "smoothup"):
             out = img_a.copy()
             dy = int(self.h * p)
@@ -362,7 +364,7 @@ class TransitionPreviewBox(ttk.Frame):
             if eff == "revealdown":
                 out.paste(img_b.crop((0, self.h - dy, self.w, self.h)), (0, self.h - dy))
             else:
-                out.paste(img_b.crop((0, self.h - dy, self.w, self.h)), (0, 0))
+                out.paste(img_b.crop((0, 0, self.w, dy)), (0, 0))
         elif eff.startswith("wipe"):
             out = img_a.copy()
             if "left" in eff:
@@ -456,7 +458,6 @@ class TransitionPreviewBox(ttk.Frame):
         raw = (self.transition_var.get() or "fade").strip().lower()
         flash_on = bool(self.flash_var.get()) if self.flash_var is not None else False
 
-        # Cicla continuamente: 0.0 -> 1.0 transizione, 1.0 -> 1.35 pausa su Clip B, poi riparte
         cycle_pos = self._phase % 1.35
         if cycle_pos <= 1.0:
             prog = cycle_pos
@@ -498,7 +499,7 @@ class BahsGuiApp(BaseWindow):
             super().__init__()
 
         self.title("BAHS · Basketball Highlights Automation Suite")
-        self.geometry("1180x860")
+        self.geometry("1180x880")
         self.minsize(720, 520)
 
         self._icon_cache: dict[tuple[str, str, int, str, str], tk.PhotoImage] = {}
@@ -508,6 +509,7 @@ class BahsGuiApp(BaseWindow):
         self.base_dir_var = tk.StringVar(value=str(Path(__file__).resolve().parent))
         self.tipo_var = tk.StringVar(value=DEFAULT_TOP_TEXT)
         self.sottotitolo_var = tk.StringVar(value=DEFAULT_SUB_TEXT)
+        self.sommario_var = tk.StringVar(value=DEFAULT_SUMMARY_TEXT)
         self.formato_var = tk.StringVar(value=DEFAULT_FORMAT)
 
         self.ts_speed_var = tk.StringVar(value="1.0")
@@ -526,11 +528,14 @@ class BahsGuiApp(BaseWindow):
         self.line_color_var = tk.StringVar(value=DEFAULT_LINE_COLOR_LABEL)
         self.title_effect_var = tk.StringVar(value=DEFAULT_TITLE_EFFECT_LABEL)
         self.subtitle_effect_var = tk.StringVar(value=DEFAULT_SUBTITLE_EFFECT_LABEL)
+        self.summary_effect_var = tk.StringVar(value=DEFAULT_SUMMARY_EFFECT_LABEL)
 
         self.fhd_title_fontsize_var = tk.StringVar(value="Auto")
         self.fhd_subtitle_fontsize_var = tk.StringVar(value="Auto")
+        self.fhd_summary_fontsize_var = tk.StringVar(value="Auto")
         self.reel_title_fontsize_var = tk.StringVar(value="Auto")
         self.reel_subtitle_fontsize_var = tk.StringVar(value="Auto")
+        self.reel_summary_fontsize_var = tk.StringVar(value="Auto")
 
         self.gui_log_file: Path | None = None
         self.log_queue: queue.Queue[str] = queue.Queue()
@@ -554,7 +559,8 @@ class BahsGuiApp(BaseWindow):
         self._asset_tab_logo_img: tk.PhotoImage | None = None
         self._asset_tab_font_title_img: tk.PhotoImage | None = None
         self._asset_tab_font_sub_img: tk.PhotoImage | None = None
-        self._last_normal_geometry: str = "1180x860"
+        self._asset_tab_font_sum_img: tk.PhotoImage | None = None
+        self._last_normal_geometry: str = "1180x880"
 
         self._load_settings()
         self.bind("<Configure>", self._on_window_configure)
@@ -591,15 +597,17 @@ class BahsGuiApp(BaseWindow):
             return cleaned
         return default_code
 
-    def _active_font_size_pair(self, fmt_slug: str) -> tuple[str, str]:
+    def _active_font_size_triple(self, fmt_slug: str) -> tuple[str, str, str]:
         if fmt_slug == "REEL":
             return (
                 self.reel_title_fontsize_var.get().strip(),
                 self.reel_subtitle_fontsize_var.get().strip(),
+                self.reel_summary_fontsize_var.get().strip(),
             )
         return (
             self.fhd_title_fontsize_var.get().strip(),
             self.fhd_subtitle_fontsize_var.get().strip(),
+            self.fhd_summary_fontsize_var.get().strip(),
         )
 
     def _on_line_color_changed(self) -> None:
@@ -643,6 +651,7 @@ class BahsGuiApp(BaseWindow):
             "window_state": win_state,
             "tipo": self.tipo_var.get(),
             "sottotitolo": self.sottotitolo_var.get(),
+            "sommario": self.sommario_var.get(),
             "formato": self.formato_var.get(),
             "ts_speed": self.ts_speed_var.get(),
             "before": self.before_var.get(),
@@ -660,10 +669,13 @@ class BahsGuiApp(BaseWindow):
             "line_color": self.line_color_var.get(),
             "title_effect": self.title_effect_var.get(),
             "subtitle_effect": self.subtitle_effect_var.get(),
+            "summary_effect": self.summary_effect_var.get(),
             "fhd_title_fontsize": self.fhd_title_fontsize_var.get(),
             "fhd_subtitle_fontsize": self.fhd_subtitle_fontsize_var.get(),
+            "fhd_summary_fontsize": self.fhd_summary_fontsize_var.get(),
             "reel_title_fontsize": self.reel_title_fontsize_var.get(),
             "reel_subtitle_fontsize": self.reel_subtitle_fontsize_var.get(),
+            "reel_summary_fontsize": self.reel_summary_fontsize_var.get(),
             "icon_style": self.icon_style_var.get(),
         }
 
@@ -740,6 +752,8 @@ class BahsGuiApp(BaseWindow):
                     self.tipo_var.set(DEFAULT_TOP_TEXT)
             if "sottotitolo" in data:
                 self.sottotitolo_var.set(str(data["sottotitolo"]))
+            if "sommario" in data:
+                self.sommario_var.set(str(data["sommario"]))
             if "formato" in data:
                 self.formato_var.set(str(data["formato"]))
             if "ts_speed" in data:
@@ -774,23 +788,32 @@ class BahsGuiApp(BaseWindow):
                 self.title_effect_var.set(str(data["title_effect"]))
             if "subtitle_effect" in data and str(data["subtitle_effect"]) in TEXT_EFFECT_LABELS:
                 self.subtitle_effect_var.set(str(data["subtitle_effect"]))
+            if "summary_effect" in data and str(data["summary_effect"]) in TEXT_EFFECT_LABELS:
+                self.summary_effect_var.set(str(data["summary_effect"]))
 
             legacy_top_fs = self._parse_saved_fontsize(data.get("title_fontsize"))
             legacy_sub_fs = self._parse_saved_fontsize(data.get("subtitle_fontsize"))
+            legacy_sum_fs = self._parse_saved_fontsize(data.get("summary_fontsize"))
 
             fhd_top = self._parse_saved_fontsize(data.get("fhd_title_fontsize")) or legacy_top_fs
             fhd_sub = self._parse_saved_fontsize(data.get("fhd_subtitle_fontsize")) or legacy_sub_fs
+            fhd_sum = self._parse_saved_fontsize(data.get("fhd_summary_fontsize")) or legacy_sum_fs
             reel_top = self._parse_saved_fontsize(data.get("reel_title_fontsize")) or legacy_top_fs
             reel_sub = self._parse_saved_fontsize(data.get("reel_subtitle_fontsize")) or legacy_sub_fs
+            reel_sum = self._parse_saved_fontsize(data.get("reel_summary_fontsize")) or legacy_sum_fs
 
             if fhd_top is not None:
                 self.fhd_title_fontsize_var.set(fhd_top)
             if fhd_sub is not None:
                 self.fhd_subtitle_fontsize_var.set(fhd_sub)
+            if fhd_sum is not None:
+                self.fhd_summary_fontsize_var.set(fhd_sum)
             if reel_top is not None:
                 self.reel_title_fontsize_var.set(reel_top)
             if reel_sub is not None:
                 self.reel_subtitle_fontsize_var.set(reel_sub)
+            if reel_sum is not None:
+                self.reel_summary_fontsize_var.set(reel_sum)
 
             if "icon_style" in data and str(data["icon_style"]) in ICON_STYLE_CHOICES:
                 self.icon_style_var.set(str(data["icon_style"]))
@@ -1792,11 +1815,12 @@ class BahsGuiApp(BaseWindow):
         ])
         return fonts[0] if fonts else None
 
-    def _resolve_role_fonts(self, extra_dir: Path) -> tuple[Path | None, Path | None]:
+    def _resolve_role_fonts(self, extra_dir: Path) -> tuple[Path | None, Path | None, Path | None]:
         fallback = self._find_extra_font_fallback(extra_dir)
         font_title = self._find_font_by_stem(extra_dir, "font_title") or fallback
         font_sub_title = self._find_font_by_stem(extra_dir, "font_sub_title") or fallback
-        return font_title, font_sub_title
+        font_summary = self._find_font_by_stem(extra_dir, "font_summary") or fallback
+        return font_title, font_sub_title, font_summary
 
     def _find_extra_music(self, base_dir: Path) -> Path | None:
         music_dir = base_dir / "MUSIC"
@@ -1920,6 +1944,7 @@ class BahsGuiApp(BaseWindow):
         logo_file: Path | None,
         font_title_file: Path | None,
         font_sub_file: Path | None,
+        font_sum_file: Path | None,
     ) -> None:
         if hasattr(self, "asset_logo_preview_lbl"):
             bg_hex = self._get_panel_bg(self.asset_logo_preview_lbl.master)
@@ -1959,6 +1984,14 @@ class BahsGuiApp(BaseWindow):
                 "_asset_tab_font_sub_img",
                 font_sub_file,
                 "Sottotitolo · Abc 123",
+            )
+
+        if hasattr(self, "asset_font_sum_preview_lbl"):
+            self._apply_font_preview_widget(
+                self.asset_font_sum_preview_lbl,
+                "_asset_tab_font_sum_img",
+                font_sum_file,
+                "Sommario · Abc 123",
             )
 
     def _stop_music_playback(self) -> None:
@@ -2027,7 +2060,7 @@ class BahsGuiApp(BaseWindow):
         extra_dir = root / "EXTRA"
 
         logo_file = self._find_extra_logo(root)
-        font_title_file, font_sub_file = self._resolve_role_fonts(extra_dir)
+        font_title_file, font_sub_file, font_sum_file = self._resolve_role_fonts(extra_dir)
         music_file = self._find_extra_music(root)
 
         if hasattr(self, "asset_logo_lbl"):
@@ -2040,10 +2073,14 @@ class BahsGuiApp(BaseWindow):
             self.asset_font_sub_lbl.configure(
                 text=f"Attuale: {font_sub_file.name}" if font_sub_file else "Attuale: nessuno"
             )
+        if hasattr(self, "asset_font_sum_lbl"):
+            self.asset_font_sum_lbl.configure(
+                text=f"Attuale: {font_sum_file.name}" if font_sum_file else "Attuale: nessuno"
+            )
         if hasattr(self, "asset_music_lbl"):
             self.asset_music_lbl.configure(text=f"Attuale: {music_file.name}" if music_file else "Attuale: nessuno")
 
-        self._refresh_asset_tab_previews(logo_file, font_title_file, font_sub_file)
+        self._refresh_asset_tab_previews(logo_file, font_title_file, font_sub_file, font_sum_file)
         self._on_line_color_changed()
 
         if self.btn_play_music is not None:
@@ -2082,12 +2119,17 @@ class BahsGuiApp(BaseWindow):
                 ("Tutti i file", "*.*"),
             ]
             title_dlg = "Seleziona Logo"
-        elif kind in ("font_title", "font_sub_title"):
+        elif kind in ("font_title", "font_sub_title", "font_summary"):
             filetypes = [
                 ("Font", "*.ttf *.otf *.ttc *.woff *.woff2"),
                 ("Tutti i file", "*.*"),
             ]
-            title_dlg = "Seleziona Font Titolo" if kind == "font_title" else "Seleziona Font Sottotitolo"
+            if kind == "font_title":
+                title_dlg = "Seleziona Font Titolo"
+            elif kind == "font_sub_title":
+                title_dlg = "Seleziona Font Sottotitolo"
+            else:
+                title_dlg = "Seleziona Font Sommario"
         else:
             filetypes = [
                 ("File Audio", "*.mp3 *.wav *.aac *.m4a *.ogg *.flac"),
@@ -2121,7 +2163,7 @@ class BahsGuiApp(BaseWindow):
             if moved:
                 self._append_log(f"[EXTRA] Backup in EXTRA/BACKUP/: {', '.join(moved)}\n")
             self._append_log(f"[EXTRA] Caricato {kind}: {target_path.name}\n")
-        elif kind in ("font_title", "font_sub_title"):
+        elif kind in ("font_title", "font_sub_title", "font_summary"):
             extra_dir.mkdir(parents=True, exist_ok=True)
             backup_dir = extra_dir / "BACKUP"
             existing_role_fonts = [
@@ -2525,12 +2567,12 @@ class BahsGuiApp(BaseWindow):
             state="readonly",
             width=24,
         )
-        tipo_combo.grid(row=0, column=1, columnspan=3, sticky=W, padx=(8, 16), pady=3)
+        tipo_combo.grid(row=0, column=1, sticky=W, padx=(8, 16), pady=3)
         tipo_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_tipo_changed())
 
-        ttk.Label(cfg, text="Formato Output:").grid(row=1, column=0, sticky=W, pady=3)
+        ttk.Label(cfg, text="Formato Output:").grid(row=0, column=2, sticky=W, pady=3)
         fmt_row = ttk.Frame(cfg)
-        fmt_row.grid(row=1, column=1, sticky=W, padx=(8, 16), pady=3)
+        fmt_row.grid(row=0, column=3, sticky=W, padx=(8, 0), pady=3)
 
         self.fmt_combo = ttk.Combobox(
             fmt_row,
@@ -2544,8 +2586,11 @@ class BahsGuiApp(BaseWindow):
         self.fmt_hint_label = ttk.Label(fmt_row, text="")
         self.fmt_hint_label.pack(side=LEFT, padx=(6, 0))
 
-        ttk.Label(cfg, text="Sottotitolo overlay:").grid(row=1, column=2, sticky=W, pady=3)
-        ttk.Entry(cfg, textvariable=self.sottotitolo_var).grid(row=1, column=3, sticky=EW, padx=(8, 0), pady=3)
+        ttk.Label(cfg, text="Sottotitolo overlay:").grid(row=1, column=0, sticky=W, pady=3)
+        ttk.Entry(cfg, textvariable=self.sottotitolo_var).grid(row=1, column=1, sticky=EW, padx=(8, 16), pady=3)
+
+        ttk.Label(cfg, text="Sommario overlay:").grid(row=1, column=2, sticky=W, pady=3)
+        ttk.Entry(cfg, textvariable=self.sommario_var).grid(row=1, column=3, sticky=EW, padx=(8, 0), pady=3)
 
         steps_box = ttk.LabelFrame(parent, text="  Esecuzione Singolo Step  ", padding=6)
         steps_box.pack(fill=BOTH, expand=True)
@@ -2793,42 +2838,67 @@ class BahsGuiApp(BaseWindow):
             width=36,
         ).pack(side=LEFT, padx=(4, 0), fill=X, expand=True)
 
+        overlay_ctrls_sum = ttk.Frame(overlay_box)
+        overlay_ctrls_sum.pack(fill=X, padx=(38, 0), pady=(5, 0))
+        ttk.Label(overlay_ctrls_sum, text="Sommario:").pack(side=LEFT)
+        ttk.Combobox(
+            overlay_ctrls_sum,
+            textvariable=self.summary_effect_var,
+            values=list(TEXT_EFFECT_LABELS.keys()),
+            state="readonly",
+            width=36,
+        ).pack(side=LEFT, padx=(4, 0), fill=X, expand=True)
+
         overlay_ctrls_fhd = ttk.Frame(overlay_box)
         overlay_ctrls_fhd.pack(fill=X, padx=(38, 0), pady=(5, 0))
-        ttk.Label(overlay_ctrls_fhd, text="1080P Titolo:").pack(side=LEFT)
+        ttk.Label(overlay_ctrls_fhd, text="1080P Tit:").pack(side=LEFT)
         ttk.Combobox(
             overlay_ctrls_fhd,
             textvariable=self.fhd_title_fontsize_var,
             values=FONT_SIZE_CHOICES,
-            width=6,
-        ).pack(side=LEFT, padx=(4, 10))
-        ttk.Label(overlay_ctrls_fhd, text="1080P Sott.:").pack(side=LEFT)
+            width=5,
+        ).pack(side=LEFT, padx=(3, 6))
+        ttk.Label(overlay_ctrls_fhd, text="Sott:").pack(side=LEFT)
         ttk.Combobox(
             overlay_ctrls_fhd,
             textvariable=self.fhd_subtitle_fontsize_var,
             values=FONT_SIZE_CHOICES,
-            width=6,
-        ).pack(side=LEFT, padx=(4, 0))
+            width=5,
+        ).pack(side=LEFT, padx=(3, 6))
+        ttk.Label(overlay_ctrls_fhd, text="Somm:").pack(side=LEFT)
+        ttk.Combobox(
+            overlay_ctrls_fhd,
+            textvariable=self.fhd_summary_fontsize_var,
+            values=FONT_SIZE_CHOICES,
+            width=5,
+        ).pack(side=LEFT, padx=(3, 0))
 
         overlay_ctrls_reel = ttk.Frame(overlay_box)
         overlay_ctrls_reel.pack(fill=X, padx=(38, 0), pady=(4, 0))
-        ttk.Label(overlay_ctrls_reel, text="REEL Titolo:").pack(side=LEFT)
+        ttk.Label(overlay_ctrls_reel, text="REEL Tit:").pack(side=LEFT)
         ttk.Combobox(
             overlay_ctrls_reel,
             textvariable=self.reel_title_fontsize_var,
             values=FONT_SIZE_CHOICES,
-            width=6,
-        ).pack(side=LEFT, padx=(4, 10))
-        ttk.Label(overlay_ctrls_reel, text="REEL Sott.:").pack(side=LEFT)
+            width=5,
+        ).pack(side=LEFT, padx=(3, 6))
+        ttk.Label(overlay_ctrls_reel, text="Sott:").pack(side=LEFT)
         ttk.Combobox(
             overlay_ctrls_reel,
             textvariable=self.reel_subtitle_fontsize_var,
             values=FONT_SIZE_CHOICES,
-            width=6,
-        ).pack(side=LEFT, padx=(4, 0))
+            width=5,
+        ).pack(side=LEFT, padx=(3, 6))
+        ttk.Label(overlay_ctrls_reel, text="Somm:").pack(side=LEFT)
+        ttk.Combobox(
+            overlay_ctrls_reel,
+            textvariable=self.reel_summary_fontsize_var,
+            values=FONT_SIZE_CHOICES,
+            width=5,
+        ).pack(side=LEFT, padx=(3, 0))
 
         self._add_param_guide(overlay_box, [
-            ("Font 1080P / REEL", "Auto = default formato (1080P: 64/58, REEL: 58/42)", "Auto, 12-240"),
+            ("Font 1080P / REEL", "Auto = default formato (1080P: 80/64/44, REEL: 80/54/38)", "Auto, 12-240"),
             ("Effetto testo", "Default: A blocchi (stile Canva); disponibili dissolvenze, scorrimento o statico", "def. 15.0s"),
         ])
 
@@ -2837,6 +2907,7 @@ class BahsGuiApp(BaseWindow):
             ("logo", "LG", "#06b6d4", "Logo Squadra / Evento", "asset_logo_lbl", "asset_logo_preview_lbl"),
             ("font_title", "FT", "#a855f7", "Font Titolo (font_title)", "asset_font_title_lbl", "asset_font_title_preview_lbl"),
             ("font_sub_title", "FS", "#8b5cf6", "Font Sottotitolo (font_sub_title)", "asset_font_sub_lbl", "asset_font_sub_preview_lbl"),
+            ("font_summary", "FM", "#6366f1", "Font Sommario (font_summary)", "asset_font_sum_lbl", "asset_font_sum_preview_lbl"),
             ("line_color", "LN", "#22c55e", "Colore Linea di Separazione", "asset_line_color_lbl", "asset_line_color_preview"),
             ("music", "MS", "#ec4899", "Musica di Sottofondo", "asset_music_lbl", None),
         ]
@@ -3013,129 +3084,217 @@ class BahsGuiApp(BaseWindow):
         self.status_queue.put((state, current_step, total_steps, progress_pct))
 
     def _poll_log_queue(self) -> None:
-        while True:
-            try:
+        try:
+            while True:
                 msg = self.log_queue.get_nowait()
-            except queue.Empty:
-                break
-            self.log_text.configure(state=NORMAL)
-            self.log_text.insert(tk.END, msg)
-            self.log_text.see(tk.END)
-            self.log_text.configure(state=DISABLED)
+                self.log_text.configure(state=NORMAL)
+                self.log_text.insert(tk.END, msg)
+                self.log_text.see(tk.END)
+                self.log_text.configure(state=DISABLED)
+        except queue.Empty:
+            pass
 
-        while True:
-            try:
-                next_state, cur_step, tot_steps, pct_val = self.status_queue.get_nowait()
-            except queue.Empty:
-                break
-            self._set_status_state(
-                next_state,
-                current_step=cur_step,
-                total_steps=tot_steps,
-                progress_pct=pct_val,
-            )
+        try:
+            while True:
+                st, cur_s, tot_s, pct = self.status_queue.get_nowait()
+                self._set_status_state(st, cur_s, tot_s, pct)
+        except queue.Empty:
+            pass
 
-        self.after(80, self._poll_log_queue)
+        self.after(60, self._poll_log_queue)
 
-    def _build_script_cmd(self, base_dir: Path, script_name: str, auto: bool) -> list[str]:
-        tipo = self._effective_tipo()
-        sub = self.sottotitolo_var.get().strip() or DEFAULT_SUB_TEXT
-        fmt = self._effective_formato()
+    def _build_script_cmd(self, script_name: str, base_dir: Path) -> list[str]:
+        script_path = Path(__file__).resolve().parent / script_name
+        tipo_raw = self._effective_tipo()
+        fmt_slug = self._effective_formato()
+        sottotitolo = self.sottotitolo_var.get().strip() or DEFAULT_SUB_TEXT
+        sommario = self.sommario_var.get().strip()
 
-        cmd = [
-            sys.executable,
-            str(base_dir / script_name),
-            "--base-dir", str(base_dir),
-            "--tipo", tipo,
-            "--sottotitolo", sub,
-            "--formato", fmt,
-        ]
+        cmd = [sys.executable, str(script_path), "--base-dir", str(base_dir)]
 
-        if script_name == "03_BAHS_identify-timestamps-ALL.py":
-            cmd.extend(["--speed", self.ts_speed_var.get().strip() or "1.0"])
+        if script_name == "02_BAHS_merge-originals-ALL.py":
+            cmd.extend(["--tipo", tipo_raw, "--formato", fmt_slug, "--auto"])
+        elif script_name == "03_BAHS_identify-timestamps-ALL.py":
+            cmd.extend(["--tipo", tipo_raw, "--formato", fmt_slug, "--speed", self.ts_speed_var.get().strip() or "1.0"])
         elif script_name == "04_BAHS_split-original-ALL.py":
-            cmd.extend(["--before", self.before_var.get().strip() or "3.0", "--after", self.after_var.get().strip() or "3.0"])
-        elif script_name == "05_BAHS_convert-clips-REEL.py":
-            chosen_model = _sanitize_yolo_model_choice(self.model_var.get())
-            self.model_var.set(chosen_model)
             cmd.extend([
-                "--model", chosen_model,
+                "--tipo", tipo_raw,
+                "--formato", fmt_slug,
+                "--before", self.before_var.get().strip() or "3.0",
+                "--after", self.after_var.get().strip() or "3.0",
+                "--auto",
+            ])
+        elif script_name == "05_BAHS_convert-clips-REEL.py":
+            selected_model = _sanitize_yolo_model_choice(self.model_var.get())
+            self.model_var.set(selected_model)
+            cmd.extend([
+                "--tipo", tipo_raw,
+                "--model", selected_model,
                 "--device", self.device_var.get().strip() or "auto",
                 "--conf", self.conf_var.get().strip() or "0.40",
                 "--alpha", self.alpha_var.get().strip() or "0.10",
                 "--gap-frames", self.gap_var.get().strip() or "60",
-                "--imgsz", self.imgsz_var.get().strip() or "1280",
-                "--before", self.before_var.get().strip() or "3.0",
-                "--after", self.after_var.get().strip() or "3.0",
+                "--auto",
             ])
+            imgsz_val = self.imgsz_var.get().strip().lower()
+            if imgsz_val and imgsz_val != "auto":
+                cmd.extend(["--imgsz", imgsz_val])
         elif script_name == "06_BAHS_merge-clips-ALL.py":
-            chosen_tr = self.transition_var.get().strip() or "fade"
-            cmd.extend(["--transition", chosen_tr])
+            cmd.extend([
+                "--tipo", tipo_raw,
+                "--formato", fmt_slug,
+                "--transition", self.transition_var.get().strip() or "fade",
+                "--auto",
+            ])
             if self.flash_var.get():
                 cmd.append("--flash")
             if self.no_fade_var.get():
                 cmd.append("--no-fade")
+        elif script_name == "07_BAHS_add-music-overlay-ALL.py":
+            cmd.extend(["--tipo", tipo_raw, "--formato", fmt_slug, "--auto"])
         elif script_name == "11_BAHS_add-text-logo-overlay-ALL.py":
-            title_eff = self._effective_text_effect(self.title_effect_var.get(), "a_blocchi")
-            sub_eff = self._effective_text_effect(self.subtitle_effect_var.get(), "a_blocchi")
+            title_eff_code = self._effective_text_effect(self.title_effect_var.get(), "a_blocchi")
+            sub_eff_code = self._effective_text_effect(self.subtitle_effect_var.get(), "a_blocchi")
+            sum_eff_code = self._effective_text_effect(self.summary_effect_var.get(), "a_blocchi")
             cmd.extend([
+                "--tipo", tipo_raw,
+                "--sottotitolo", sottotitolo,
+                "--sommario", sommario,
+                "--formato", fmt_slug,
                 "--duration", self.duration_var.get().strip() or "15.0",
                 "--line-color", self._effective_line_color_hex(),
-                "--title-effect", title_eff,
-                "--subtitle-effect", sub_eff,
+                "--title-effect", title_eff_code,
+                "--subtitle-effect", sub_eff_code,
+                "--summary-effect", sum_eff_code,
+                "--auto",
             ])
-            t_fs, s_fs = self._active_font_size_pair(fmt)
-            if t_fs.isdigit() and int(t_fs) > 0:
-                cmd.extend(["--title-fontsize", str(int(t_fs))])
-            if s_fs.isdigit() and int(s_fs) > 0:
-                cmd.extend(["--subtitle-fontsize", str(int(s_fs))])
+            title_fs, sub_fs, sum_fs = self._active_font_size_triple(fmt_slug)
+            if title_fs.isdigit() and int(title_fs) > 0:
+                cmd.extend(["--title-fontsize", title_fs])
+            if sub_fs.isdigit() and int(sub_fs) > 0:
+                cmd.extend(["--subtitle-fontsize", sub_fs])
+            if sum_fs.isdigit() and int(sum_fs) > 0:
+                cmd.extend(["--summary-fontsize", sum_fs])
 
-        if auto:
-            cmd.append("--auto")
         return cmd
 
-    def _plan_pipeline(self, base_dir: Path) -> list[tuple[str, bool]]:
+    def _compute_pipeline_steps(self, base_dir: Path) -> list[str]:
         tipo_raw = self._effective_tipo()
-        tipo_upper = tipo_raw.strip().upper()
-        fmt = self._effective_formato()
+        fmt_slug = self._effective_formato()
+        tipo_slug = sanitize_slug(tipo_raw)
+        is_highlights = tipo_raw.upper() == "HIGHLIGHTS"
+        skip_music = tipo_raw.upper() in NO_MUSIC_TYPES
 
-        if tipo_upper != "HIGHLIGHTS":
-            plan = [("02_BAHS_merge-originals-ALL.py", True)]
-            if tipo_upper not in NO_MUSIC_TYPES:
-                plan.append(("07_BAHS_add-music-overlay-ALL.py", True))
-            plan.append(("11_BAHS_add-text-logo-overlay-ALL.py", True))
-            return plan
+        if not is_highlights:
+            steps = ["02_BAHS_merge-originals-ALL.py"]
+            if not skip_music:
+                steps.append("07_BAHS_add-music-overlay-ALL.py")
+            steps.append("11_BAHS_add-text-logo-overlay-ALL.py")
+            return steps
 
-        skip_ts = has_valid_timestamps(base_dir / "OUT" / "timestamps.txt")
-        plan: list[tuple[str, bool]] = [("02_BAHS_merge-originals-ALL.py", True)]
-        if not skip_ts:
-            plan.append(("03_BAHS_identify-timestamps-ALL.py", False))
-        plan.append(("04_BAHS_split-original-ALL.py", True))
-        if fmt == "REEL":
-            plan.append(("05_BAHS_convert-clips-REEL.py", True))
-        plan.extend([
-            ("06_BAHS_merge-clips-ALL.py", True),
-            ("07_BAHS_add-music-overlay-ALL.py", True),
-            ("11_BAHS_add-text-logo-overlay-ALL.py", True),
-        ])
-        return plan
+        out_dir = base_dir / "OUT"
+        ts_specific = out_dir / f"{tipo_slug}_{fmt_slug}_timestamps.txt"
+        ts_generic = out_dir / "timestamps.txt"
+        has_ts = has_valid_timestamps(ts_specific) or has_valid_timestamps(ts_generic)
+
+        steps: list[str] = ["02_BAHS_merge-originals-ALL.py"]
+        if not has_ts:
+            steps.append("03_BAHS_identify-timestamps-ALL.py")
+        steps.append("04_BAHS_split-original-ALL.py")
+        if fmt_slug == "REEL":
+            steps.append("05_BAHS_convert-clips-REEL.py")
+        steps.append("06_BAHS_merge-clips-ALL.py")
+        if not skip_music:
+            steps.append("07_BAHS_add-music-overlay-ALL.py")
+        steps.append("11_BAHS_add-text-logo-overlay-ALL.py")
+        return steps
+
+    def _ensure_in_videos_before_run(self, base_dir: Path, scripts: list[str]) -> bool:
+        self._refresh_in_videos_status()
+        if self._list_in_videos(base_dir):
+            return True
+
+        tipo_raw = self._effective_tipo()
+        fmt_slug = self._effective_formato()
+
+        if (
+            len(scripts) == 1
+            and scripts[0] == "05_BAHS_convert-clips-REEL.py"
+            and fmt_slug == "REEL"
+            and self._has_1080p_clips(base_dir, tipo_raw)
+        ):
+            self._append_log(
+                "[IN] Cartella IN/ vuota, ma trovate clip 1080P pronte in OUT/: avvio diretto step 05 REEL.\n"
+            )
+            return True
+
+        wants_upload = messagebox.askyesno(
+            "Nessun video in IN/",
+            "La cartella IN/ non contiene alcun video sorgente.\n\n"
+            "Vuoi selezionare e caricare ora uno o più video in IN/ prima di avviare l'elaborazione?",
+        )
+        if not wants_upload:
+            self._append_log("[GUI] Esecuzione annullata: nessun video presente in IN/.\n")
+            return False
+
+        self._upload_videos_to_in(auto_start_pipeline=True)
+        return False
+
+    def _start_single_step(self, script_name: str) -> None:
+        base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
+        if not self._ensure_in_videos_before_run(base_dir, [script_name]):
+            return
+        self._launch_steps([script_name], mode_label=f"STEP SINGOLO: {script_name}")
+
+    def _start_full_pipeline(self) -> None:
+        base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
+        ensure_project_dirs(base_dir, include_model_dir=True)
+        steps = self._compute_pipeline_steps(base_dir)
+        if not self._ensure_in_videos_before_run(base_dir, steps):
+            return
+        self._launch_steps(steps, mode_label="PIPELINE COMPLETA")
+
+    def _launch_steps(self, scripts: list[str], mode_label: str) -> None:
+        if self.worker_thread and self.worker_thread.is_alive():
+            messagebox.showwarning("Elaborazione in corso", "Attendi il completamento o premi 'Interrompi Pipeline'.")
+            return
+
+        self._save_settings()
+        base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
+        ensure_project_dirs(base_dir, include_model_dir=True)
+
+        self.stop_requested = False
+        self.btn_run_all.configure(state=DISABLED)
+        self.btn_stop.configure(state=NORMAL)
+        total_steps = len(scripts)
+        self._set_status_state("in_corso", current_step=1, total_steps=total_steps, progress_pct=0)
+
+        self._append_log(f"\n{'=' * 72}\n[GUI] Avvio {mode_label} | Tipo={self._effective_tipo()} | Formato={self._effective_formato()}\n{'=' * 72}\n")
+
+        self.worker_thread = threading.Thread(
+            target=self._run_worker,
+            args=(scripts, base_dir),
+            daemon=True,
+        )
+        self.worker_thread.start()
 
     def _terminate_process_tree(self, proc: subprocess.Popen | None) -> None:
         if proc is None or proc.poll() is not None:
             return
-        pid = proc.pid
         try:
             if os.name == "nt":
                 subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     creationflags=subprocess.CREATE_NO_WINDOW,
-                    check=False,
                 )
             else:
-                import signal
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         except Exception:
             try:
                 proc.kill()
@@ -3144,273 +3303,166 @@ class BahsGuiApp(BaseWindow):
 
     def _kill_project_ffmpeg_processes(self, base_dir: Path) -> int:
         killed = 0
-        proj_markers = {str(base_dir).lower(), str((base_dir / "TMP").resolve()).lower()}
-        try:
-            if os.name == "nt":
+        norm_root = str(base_dir.resolve()).lower().replace("\\", "/")
+        if os.name == "nt":
+            try:
                 ps_cmd = (
-                    "Get-CimInstance Win32_Process | "
-                    "Where-Object { $_.Name -in @('ffmpeg.exe','ffprobe.exe') } | "
-                    "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+                    "$procs = Get-CimInstance Win32_Process -Filter \"Name='ffmpeg.exe' OR Name='ffprobe.exe'\"; "
+                    "$count = 0; "
+                    "foreach ($p in $procs) { "
+                    "  $cmd = ($p.CommandLine -replace '\\\\','/').ToLower(); "
+                    f"  if ($cmd -like '*{norm_root}*') {{ "
+                    "    Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; "
+                    "    $count++; "
+                    "  } "
+                    "} "
+                    "Write-Output $count"
                 )
                 res = subprocess.run(
                     ["powershell", "-NoProfile", "-Command", ps_cmd],
                     capture_output=True,
                     text=True,
                     creationflags=subprocess.CREATE_NO_WINDOW,
-                    check=False,
                 )
-                raw = (res.stdout or "").strip()
-                if raw:
-                    data = json.loads(raw)
-                    items = data if isinstance(data, list) else [data]
-                    for item in items:
-                        cmd_line = str(item.get("CommandLine") or "").lower()
-                        proc_pid = item.get("ProcessId")
-                        if proc_pid and any(m in cmd_line for m in proj_markers):
-                            subprocess.run(
-                                ["taskkill", "/F", "/PID", str(proc_pid)],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                creationflags=subprocess.CREATE_NO_WINDOW,
-                                check=False,
-                            )
-                            killed += 1
-            else:
-                res = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True, check=False)
-                for line in (res.stdout or "").splitlines():
-                    low = line.lower()
-                    if ("ffmpeg" in low or "ffprobe" in low) and any(m in low for m in proj_markers):
-                        parts = line.strip().split(None, 1)
-                        if parts and parts[0].isdigit():
-                            os.kill(int(parts[0]), 9)
-                            killed += 1
-        except Exception as exc:
-            self._append_log(f"[STOP][WARN] Controllo processi ffmpeg/ffprobe: {exc}\n")
+                out_str = (res.stdout or "").strip().splitlines()
+                if out_str and out_str[-1].isdigit():
+                    killed = int(out_str[-1])
+            except Exception:
+                pass
+        else:
+            try:
+                res = subprocess.run(
+                    ["pkill", "-9", "-f", f"ffmpeg.*{base_dir.resolve()}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if res.returncode == 0:
+                    killed = 1
+            except Exception:
+                pass
         return killed
 
     def _cleanup_video_temp_files(self, base_dir: Path) -> int:
-        tmp_dir = (base_dir / "TMP").resolve()
-        if not tmp_dir.is_dir():
-            return 0
-
         removed = 0
-        protected = {"_bahs_ball_icon.ico"}
-
-        for pattern in TEMP_VIDEO_PATTERNS:
-            for f_path in tmp_dir.glob(pattern):
-                if f_path.name in protected:
-                    continue
-                try:
-                    if f_path.is_file() or f_path.is_symlink():
-                        f_path.unlink(missing_ok=True)
-                        removed += 1
-                except Exception as exc:
-                    self._append_log(f"[CLEAN-TMP][WARN] Impossibile rimuovere {f_path.name}: {exc}\n")
-
-        for sub_dir in tmp_dir.iterdir():
-            if sub_dir.name in protected:
+        target_dirs = [
+            base_dir / "TMP",
+            base_dir / "OUT",
+            base_dir / "FINAL",
+        ]
+        for folder in target_dirs:
+            if not folder.is_dir():
                 continue
-            if sub_dir.is_dir() and sub_dir.name.startswith("merge_"):
-                try:
-                    shutil.rmtree(sub_dir, ignore_errors=False)
-                    removed += 1
-                except Exception as exc:
-                    self._append_log(f"[CLEAN-TMP][WARN] Impossibile rimuovere cartella {sub_dir.name}: {exc}\n")
-
+            for pattern in TEMP_VIDEO_PATTERNS:
+                for item in folder.glob(pattern):
+                    try:
+                        if item.is_file():
+                            item.unlink()
+                            removed += 1
+                    except Exception:
+                        pass
+            for sub in folder.glob("pil_blocks_*"):
+                if sub.is_dir():
+                    try:
+                        shutil.rmtree(sub, ignore_errors=True)
+                        removed += 1
+                    except Exception:
+                        pass
         return removed
 
-    def _finalize_stop_cleanup(self, base_dir: Path, extra_killed: int) -> None:
-        removed = self._cleanup_video_temp_files(base_dir)
-        msg = f"[STOP] Interruzione completata: ripuliti {removed} elementi temporanei in TMP/"
-        if extra_killed > 0:
-            msg += f" e chiusi {extra_killed} processi ffmpeg/ffprobe aggiuntivi"
-        self._append_log(msg + ".\n")
+    def _stop_process(self) -> None:
+        self.stop_requested = True
+        base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
+        self._append_log("\n[GUI] Interruzione richiesta: chiusura processi FFmpeg/Python e pulizia file temporanei...\n")
 
-    def _run_commands_worker(self, base_dir: Path, commands: list[tuple[str, list[str]]]) -> None:
-        self.stop_requested = False
-        total_steps = len(commands)
+        self._terminate_process_tree(self.current_proc)
+        killed_ff = self._kill_project_ffmpeg_processes(base_dir)
+        removed_tmp = self._cleanup_video_temp_files(base_dir)
+
+        self._append_log(
+            f"[GUI] Stop completato (processi FFmpeg terminati: {killed_ff}, file temporanei rimossi: {removed_tmp}).\n"
+        )
+        self._set_status_state("errore")
+
+    def _run_worker(self, scripts: list[str], base_dir: Path) -> None:
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+
         final_state = "terminato"
-        final_step: int | None = total_steps if total_steps > 0 else None
-        last_pct = 0
+        total_steps = len(scripts)
+
         try:
-            for idx, (script_name, cmd) in enumerate(commands, start=1):
+            for idx, script_name in enumerate(scripts, start=1):
                 if self.stop_requested:
-                    self._append_log("\n[GUI] Esecuzione interrotta dall'utente.\n")
                     final_state = "errore"
-                    final_step = idx
                     break
 
-                start_pct = int(round(((idx - 1) / max(1, total_steps)) * 100.0))
-                last_pct = start_pct
-                self._set_status_from_worker("in_corso", current_step=idx, total_steps=total_steps, progress_pct=start_pct)
+                self._set_status_from_worker("in_corso", idx, total_steps, 0)
+                cmd = self._build_script_cmd(script_name, base_dir)
+                self._append_log(f"\n>>> [{idx}/{total_steps}] Avvio {script_name}...\n")
 
-                script_path = base_dir / script_name
-                if not script_path.is_file():
-                    self._append_log(f"\n[GUI][ERRORE] Script non trovato: {script_path}\n")
-                    final_state = "errore"
-                    final_step = idx
-                    break
+                creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(base_dir),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=env,
+                    creationflags=creationflags,
+                )
+                self.current_proc = proc
 
-                self._append_log(f"\n=== Avvio {script_name} (Step {idx}/{total_steps}) ===\n")
-
-                is_interactive_03 = script_name == "03_BAHS_identify-timestamps-ALL.py"
-                if is_interactive_03 and os.name == "nt":
-                    self._append_log("[GUI] Apertura console interattiva per identificazione timestamp...\n")
-                    proc = subprocess.Popen(
-                        cmd,
-                        cwd=str(base_dir),
-                        creationflags=subprocess.CREATE_NEW_CONSOLE,
-                    )
-                    self.current_proc = proc
-                    rc = proc.wait()
-                    self.current_proc = None
-                else:
-                    proc = subprocess.Popen(
-                        cmd,
-                        cwd=str(base_dir),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        start_new_session=(os.name != "nt"),
-                    )
-                    self.current_proc = proc
-                    assert proc.stdout is not None
-                    for line in proc.stdout:
-                        clean_line = ANSI_RE.sub("", line).rstrip("\r\n")
+                if proc.stdout:
+                    for raw_line in iter(proc.stdout.readline, ""):
+                        if self.stop_requested:
+                            self._terminate_process_tree(proc)
+                            break
+                        clean_line = ANSI_RE.sub("", raw_line).rstrip("\r\n")
                         m_prog = PROGRESS_RE.match(clean_line.strip())
                         if m_prog:
-                            step_p = max(0.0, min(100.0, float(m_prog.group(1))))
-                            overall_p = int(round(((idx - 1) + (step_p / 100.0)) / max(1, total_steps) * 100.0))
-                            if overall_p != last_pct:
-                                last_pct = overall_p
-                                self._set_status_from_worker(
-                                    "in_corso",
-                                    current_step=idx,
-                                    total_steps=total_steps,
-                                    progress_pct=overall_p,
-                                )
+                            pct_val = int(m_prog.group(1))
+                            self._set_status_from_worker("in_corso", idx, total_steps, pct_val)
                             continue
+                        if clean_line.strip():
+                            self._append_log(clean_line + "\n")
 
-                        if not clean_line.strip():
-                            continue
-                        if "\r" in clean_line:
-                            clean_line = clean_line.split("\r")[-1]
-                        self._append_log(clean_line + "\n")
-
-                    rc = proc.wait()
-                    self.current_proc = None
+                rc = proc.wait()
+                self.current_proc = None
 
                 if self.stop_requested:
-                    self._append_log("\n[GUI] Processo terminato su richiesta.\n")
+                    self._kill_project_ffmpeg_processes(base_dir)
+                    self._cleanup_video_temp_files(base_dir)
+                    self._append_log("[GUI] Elaborazione interrotta e file temporanei ripuliti.\n")
                     final_state = "errore"
-                    final_step = idx
-                    break
-                if rc != 0:
-                    self._append_log(f"\n[GUI][ERRORE] {script_name} terminato con codice {rc}. Pipeline fermata.\n")
-                    final_state = "errore"
-                    final_step = idx
                     break
 
-                done_pct = int(round((idx / max(1, total_steps)) * 100.0))
-                last_pct = done_pct
-                self._append_log(f"=== Completato {script_name} (Step {idx}/{total_steps}) ===\n")
-                self._set_status_from_worker("in_corso", current_step=idx, total_steps=total_steps, progress_pct=done_pct)
+                if rc != 0:
+                    self._cleanup_video_temp_files(base_dir)
+                    self._append_log(f"\n[GUI][ERRORE] {script_name} terminato con codice {rc}.\n")
+                    final_state = "errore"
+                    break
+
+                self._set_status_from_worker("in_corso", idx, total_steps, 100)
+                self._append_log(f"<<< [{idx}/{total_steps}] {script_name} completato con successo.\n")
+            else:
+                self._append_log(f"\n{'=' * 72}\n[GUI] Elaborazione terminata! Controlla la cartella FINAL/.\n{'=' * 72}\n")
+                final_state = "terminato"
         except Exception as exc:
-            self._append_log(f"\n[GUI][ERRORE] Eccezione imprevista: {exc}\n")
+            self._append_log(f"\n[GUI][ECCEZIONE] {exc}\n")
             final_state = "errore"
-            final_step = self.status_current_step
         finally:
             self.current_proc = None
-            if self.stop_requested:
-                self._kill_project_ffmpeg_processes(base_dir)
-                self._cleanup_video_temp_files(base_dir)
-            end_pct = 100 if final_state == "terminato" else last_pct
-            self._set_status_from_worker(
-                final_state,
-                current_step=final_step,
-                total_steps=total_steps,
-                progress_pct=end_pct,
-            )
+            self._set_status_from_worker(final_state, None, total_steps, None)
             self.after(0, self._on_worker_finished)
 
     def _on_worker_finished(self) -> None:
         self.btn_run_all.configure(state=NORMAL)
         self.btn_stop.configure(state=DISABLED)
         self._refresh_in_videos_status()
-
-    def _begin_worker(self, commands: list[tuple[str, list[str]]]) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
-            messagebox.showwarning("Elaborazione in corso", "Attendi o interrompi l'esecuzione corrente prima di avviare un nuovo comando.")
-            return
-
-        chosen_model = _sanitize_yolo_model_choice(self.model_var.get())
-        self.model_var.set(chosen_model)
-
-        self._save_settings()
-        base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
-        ensure_project_dirs(root := base_dir, include_model_dir=True)
-
-        total_steps = len(commands)
-        self.btn_run_all.configure(state=DISABLED)
-        self.btn_stop.configure(state=NORMAL)
-        self._set_status_state(
-            "in_corso",
-            current_step=1 if total_steps > 0 else None,
-            total_steps=total_steps,
-            progress_pct=0 if total_steps > 0 else None,
-        )
-        self.worker_thread = threading.Thread(target=self._run_commands_worker, args=(root, commands), daemon=True)
-        self.worker_thread.start()
-
-    def _start_full_pipeline(self) -> None:
-        base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
-        in_videos = self._list_in_videos(base_dir)
-        self._refresh_in_videos_status()
-        if not in_videos:
-            load_now = messagebox.askyesno(
-                "Cartella IN vuota",
-                "Non ci sono file video nella cartella IN/.\nVuoi caricarli ora prima di avviare la pipeline?",
-            )
-            if load_now:
-                self._upload_videos_to_in(auto_start_pipeline=True)
-            return
-
-        plan = self._plan_pipeline(base_dir)
-        commands = [(script, self._build_script_cmd(base_dir, script, auto=auto)) for script, auto in plan]
-        self._begin_worker(commands)
-
-    def _start_single_step(self, script_name: str) -> None:
-        base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
-        if script_name == "05_BAHS_convert-clips-REEL.py":
-            tipo_raw = self._effective_tipo()
-            if not self._has_1080p_clips(base_dir, tipo_raw):
-                plan: list[tuple[str, bool]] = []
-                if not has_valid_timestamps(base_dir / "OUT" / "timestamps.txt"):
-                    plan.append(("03_BAHS_identify-timestamps-ALL.py", False))
-                plan.append(("05_BAHS_convert-clips-REEL.py", True))
-                self._append_log(
-                    "[GUI] Clip 1080P non trovate in OUT/: lo step 05 invocherà automaticamente lo step 04 prima della conversione REEL.\n"
-                )
-                commands = [(s, self._build_script_cmd(base_dir, s, auto=a)) for s, a in plan]
-                self._begin_worker(commands)
-                return
-
-        is_interactive = script_name == "03_BAHS_identify-timestamps-ALL.py"
-        cmd = self._build_script_cmd(base_dir, script_name, auto=not is_interactive)
-        self._begin_worker([(script_name, cmd)])
-
-    def _stop_process(self) -> None:
-        self.stop_requested = True
-        self.btn_stop.configure(state=DISABLED)
-        base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
-        proc = self.current_proc
-        self.current_proc = None
-
-        self._terminate_process_tree(proc)
-        extra_killed = self._kill_project_ffmpeg_processes(base_dir)
-        self.after(250, lambda k=extra_killed, bd=base_dir: self._finalize_stop_cleanup(bd, k))
 
 
 def main() -> None:

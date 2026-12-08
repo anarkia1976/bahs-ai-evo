@@ -22,6 +22,7 @@ except ImportError:
 from bahs_core import (
     BOLD,
     DEFAULT_SUB_TEXT,
+    DEFAULT_SUMMARY_TEXT,
     DEFAULT_TOP_TEXT,
     FONT_EXTS,
     LOGO_EXTS,
@@ -52,6 +53,7 @@ FHD_LOGO_MARGIN_X = 40
 FHD_LOGO_MARGIN_Y = 36
 FHD_DEFAULT_TOP_FONTSIZE = 80
 FHD_DEFAULT_SUB_FONTSIZE = 64
+FHD_DEFAULT_SUMMARY_FONTSIZE = 44
 
 # Formato REEL (1080x1920 verticale 9:16)
 REEL_WIDTH = 1080
@@ -62,6 +64,7 @@ REEL_LOGO_MARGIN_Y = 120
 REEL_THREE_QUARTER_Y = 1380
 REEL_DEFAULT_TOP_FONTSIZE = 80
 REEL_DEFAULT_SUB_FONTSIZE = 54
+REEL_DEFAULT_SUMMARY_FONTSIZE = 38
 
 # 1.0 = mantiene solo l'eventuale trasparenza nativa del file logo; < 1.0 aggiunge semitrasparenza extra
 LOGO_OPACITY = 0.70
@@ -83,6 +86,7 @@ TEXT_EFFECT_CHOICES = (
 )
 DEFAULT_TITLE_EFFECT = "a_blocchi"
 DEFAULT_SUBTITLE_EFFECT = "a_blocchi"
+DEFAULT_SUMMARY_EFFECT = "a_blocchi"
 
 
 def _emit_progress(pct: int) -> None:
@@ -103,17 +107,72 @@ def resolve_font_sizes(
     fmt_slug: str,
     title_fontsize: int | None = None,
     subtitle_fontsize: int | None = None,
-) -> tuple[int, int]:
+    summary_fontsize: int | None = None,
+) -> tuple[int, int, int]:
     if fmt_slug == "REEL":
         default_top = REEL_DEFAULT_TOP_FONTSIZE
         default_sub = REEL_DEFAULT_SUB_FONTSIZE
+        default_sum = REEL_DEFAULT_SUMMARY_FONTSIZE
     else:
         default_top = FHD_DEFAULT_TOP_FONTSIZE
         default_sub = FHD_DEFAULT_SUB_FONTSIZE
+        default_sum = FHD_DEFAULT_SUMMARY_FONTSIZE
 
     top_fs = int(title_fontsize) if title_fontsize and int(title_fontsize) > 0 else default_top
     sub_fs = int(subtitle_fontsize) if subtitle_fontsize and int(subtitle_fontsize) > 0 else default_sub
-    return top_fs, sub_fs
+    sum_fs = int(summary_fontsize) if summary_fontsize and int(summary_fontsize) > 0 else default_sum
+    return top_fs, sub_fs, sum_fs
+
+
+def compute_overlay_vertical_layout(
+    fmt_slug: str,
+    target_h: int,
+    margin_y: int,
+    top_fontsize: int,
+    sub_fontsize: int,
+    sum_fontsize: int,
+    line_h: int,
+    line_gap_top: int,
+    line_gap_sub: int,
+    has_summary: bool,
+) -> dict[str, int]:
+    """
+    Calcola la posizione verticale adattiva delle 3 righe (Titolo, Linea, Sottotitolo, Sommario)
+    nello scenario 1080P oppure REEL.
+    """
+    sum_gap = 10 if fmt_slug == "REEL" else 8
+
+    if fmt_slug == "REEL":
+        top_y = REEL_THREE_QUARTER_Y
+        line_y = top_y + top_fontsize + line_gap_top
+        sub_y = line_y + line_h + line_gap_sub
+        sum_y = sub_y + sub_fontsize + sum_gap
+
+        if has_summary:
+            bottom_limit = target_h - margin_y
+            sum_bottom = sum_y + int(round(sum_fontsize * 1.15))
+            if sum_bottom > bottom_limit:
+                shift_up = sum_bottom - bottom_limit
+                top_y = max(margin_y, top_y - shift_up)
+                line_y = top_y + top_fontsize + line_gap_top
+                sub_y = line_y + line_h + line_gap_sub
+                sum_y = sub_y + sub_fontsize + sum_gap
+    else:
+        if has_summary:
+            sum_y = max(margin_y, target_h - margin_y - sum_fontsize)
+            sub_y = max(margin_y, sum_y - sum_gap - sub_fontsize)
+        else:
+            sum_y = max(margin_y, target_h - margin_y - sum_fontsize)
+            sub_y = max(margin_y, target_h - margin_y - sub_fontsize)
+        line_y = max(margin_y, sub_y - line_gap_sub - line_h)
+        top_y = max(margin_y, line_y - line_gap_top - top_fontsize)
+
+    return {
+        "top_y": top_y,
+        "line_y": line_y,
+        "sub_y": sub_y,
+        "sum_y": sum_y,
+    }
 
 
 def build_motion_expressions(
@@ -226,7 +285,7 @@ def _render_blocks_reveal_band(
     fps: int,
 ):
     """
-    Genera un singolo frame RGBA trasparente per una fascia (titolo o sottotitolo)
+    Genera un singolo frame RGBA trasparente per una fascia (titolo, sottotitolo o sommario)
     con animazione 'Blocks Reveal' in stile Canva.
     """
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -338,11 +397,20 @@ def generate_blocks_reveal_sequence(
     sub_block_w: int,
     sub_block_h: int,
     sub_block_y: int,
+    sum_enabled: bool,
+    sum_text: str,
+    sum_font_path: Path | None,
+    sum_fontsize: int,
+    sum_x: int,
+    sum_y: int,
+    sum_block_w: int,
+    sum_block_h: int,
+    sum_block_y: int,
     logger: logging.Logger,
 ) -> Path | None:
     """
     Genera una sequenza di frame PNG trasparenti (RGBA) con l'animazione 'Blocks Reveal'
-    di Canva per titolo e/o sottotitolo. Restituisce il pattern path `frame_%04d.png`.
+    di Canva per titolo, sottotitolo e/o sommario. Restituisce il pattern path `frame_%04d.png`.
     """
     if not HAS_PIL or Image is None or ImageDraw is None:
         logger.warning(f"[{SCRIPT_NAME}] Pillow non disponibile: impossibile generare sequenza a_blocchi.")
@@ -356,6 +424,7 @@ def generate_blocks_reveal_sequence(
 
     top_font = _load_pil_font(top_font_path, top_fontsize) if top_enabled else None
     sub_font = _load_pil_font(sub_font_path, sub_fontsize) if sub_enabled else None
+    sum_font = _load_pil_font(sum_font_path, sum_fontsize) if sum_enabled else None
 
     t0_top = 0.0
     t_rev_top = t0_top + max(0.22, trans_time * 0.70)
@@ -368,6 +437,12 @@ def generate_blocks_reveal_sequence(
     t_out_s_sub = max(t_rev_sub + 0.05, hold_end + 0.08)
     t_out_m_sub = min(duration_sec, t_out_s_sub + max(0.22, trans_time * 0.55))
     t_out_e_sub = min(duration_sec, t_out_m_sub + max(0.18, trans_time * 0.45))
+
+    t0_sum = (t0_sub + 0.14) if sub_enabled else (0.14 if top_enabled else 0.0)
+    t_rev_sum = min(duration_sec, t0_sum + max(0.24, trans_time * 0.75))
+    t_out_s_sum = max(t_rev_sum + 0.05, hold_end + 0.14)
+    t_out_m_sum = min(duration_sec, t_out_s_sum + max(0.22, trans_time * 0.55))
+    t_out_e_sum = min(duration_sec, t_out_m_sum + max(0.18, trans_time * 0.45))
 
     for idx in range(num_frames):
         t = idx / float(fps)
@@ -414,6 +489,27 @@ def generate_blocks_reveal_sequence(
                 fps=fps,
             )
             frame = Image.alpha_composite(frame, sub_layer)
+
+        if sum_enabled:
+            sum_layer = _render_blocks_reveal_band(
+                width=width,
+                height=height,
+                text_x=sum_x,
+                text_y=sum_y,
+                text=sum_text,
+                font=sum_font,
+                block_w=sum_block_w,
+                block_h=sum_block_h,
+                block_y=sum_block_y,
+                t=t,
+                t0=t0_sum,
+                t_reveal_end=t_rev_sum,
+                t_out_start=t_out_s_sum,
+                t_out_mid=t_out_m_sum,
+                t_out_end=t_out_e_sum,
+                fps=fps,
+            )
+            frame = Image.alpha_composite(frame, sum_layer)
 
         frame_path = out_frames_dir / f"frame_{idx:04d}.png"
         frame.save(frame_path, format="PNG", optimize=False)
@@ -548,22 +644,26 @@ def measure_text_width_px(text: str, font_path: Path | None, font_size: int) -> 
 def compute_dynamic_line_width(
     top_text: str,
     dynamic_text: str,
+    summary_text: str,
     top_font_path: Path | None,
     sub_font_path: Path | None,
+    sum_font_path: Path | None,
     top_fontsize: int,
     sub_fontsize: int,
+    sum_fontsize: int,
     min_width: int,
     max_width: int,
     extra_padding: int,
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, int]:
     top_w = measure_text_width_px(top_text, top_font_path, top_fontsize)
     sub_w = measure_text_width_px(dynamic_text, sub_font_path, sub_fontsize)
-    longest_text_w = max(top_w, sub_w)
+    sum_w = measure_text_width_px(summary_text, sum_font_path, sum_fontsize)
+    longest_text_w = max(top_w, sub_w, sum_w)
     raw_line_w = longest_text_w + max(0, int(extra_padding))
     clamped_w = max(int(min_width), min(int(max_width), raw_line_w))
     if clamped_w % 2 != 0:
         clamped_w += 1
-    return clamped_w, top_w, sub_w
+    return clamped_w, top_w, sub_w, sum_w
 
 
 def is_video_already_normalized(vid_info: dict, target_w: int, target_h: int) -> bool:
@@ -618,7 +718,7 @@ def find_generic_font(extra_dir: Path) -> Path | None:
     return font_candidates[0] if font_candidates else None
 
 
-def find_extra_assets(extra_dir: Path) -> tuple[Path | None, Path | None, Path | None]:
+def find_extra_assets(extra_dir: Path) -> tuple[Path | None, Path | None, Path | None, Path | None]:
     logo_path: Path | None = None
     if extra_dir.is_dir():
         preferred_logo = extra_dir / "logo.png"
@@ -643,7 +743,8 @@ def find_extra_assets(extra_dir: Path) -> tuple[Path | None, Path | None, Path |
     fallback_font = find_generic_font(extra_dir)
     font_title_path = find_font_by_stem(extra_dir, "font_title") or fallback_font
     font_sub_title_path = find_font_by_stem(extra_dir, "font_sub_title") or fallback_font
-    return logo_path, font_title_path, font_sub_title_path
+    font_summary_path = find_font_by_stem(extra_dir, "font_summary") or fallback_font
+    return logo_path, font_title_path, font_sub_title_path, font_summary_path
 
 
 def resolve_system_fallback_font() -> Path | None:
@@ -687,30 +788,41 @@ def build_overlay_filter_complex(
     fmt_slug: str,
     top_text: str,
     dynamic_text: str,
+    summary_text: str,
     has_logo: bool,
     logo_h: int,
     top_fontfile_escaped: str | None,
     sub_fontfile_escaped: str | None,
+    sum_fontfile_escaped: str | None,
     already_normalized: bool,
     duration_sec: float = TEXT_DISPLAY_DURATION_SEC,
     line_color: str = DEFAULT_LINE_COLOR,
     top_font_path: Path | None = None,
     sub_font_path: Path | None = None,
+    sum_font_path: Path | None = None,
     title_effect: str = DEFAULT_TITLE_EFFECT,
     subtitle_effect: str = DEFAULT_SUBTITLE_EFFECT,
+    summary_effect: str = DEFAULT_SUMMARY_EFFECT,
     top_fontsize: int | None = None,
     sub_fontsize: int | None = None,
+    sum_fontsize: int | None = None,
     logo_opacity: float = LOGO_OPACITY,
     pil_anim_input_idx: int | None = None,
     pil_anim_duration_sec: float = 0.0,
     skip_top_drawtext: bool = False,
     skip_sub_drawtext: bool = False,
+    skip_sum_drawtext: bool = False,
 ) -> tuple[str, str]:
+    clean_sum = summary_text.strip()
+    has_summary = bool(clean_sum)
+
     escaped_top = escape_drawtext(top_text.strip())
     escaped_sub = escape_drawtext(dynamic_text.strip())
+    escaped_sum = escape_drawtext(clean_sum)
     ffmpeg_line_col = normalize_ffmpeg_color(line_color)
     title_eff = normalize_text_effect(title_effect, DEFAULT_TITLE_EFFECT)
     sub_eff = normalize_text_effect(subtitle_effect, DEFAULT_SUBTITLE_EFFECT)
+    sum_eff = normalize_text_effect(summary_effect, DEFAULT_SUMMARY_EFFECT)
     clamped_opacity = max(0.0, min(1.0, float(logo_opacity)))
 
     trans_time = min(0.8, max(0.25, duration_sec * 0.2))
@@ -718,8 +830,11 @@ def build_overlay_filter_complex(
 
     top_font_opt = f":fontfile='{top_fontfile_escaped}'" if top_fontfile_escaped else ""
     sub_font_opt = f":fontfile='{sub_fontfile_escaped}'" if sub_fontfile_escaped else ""
+    sum_font_opt = f":fontfile='{sum_fontfile_escaped}'" if sum_fontfile_escaped else ""
 
-    eff_top_fs, eff_sub_fs = resolve_font_sizes(fmt_slug, top_fontsize, sub_fontsize)
+    eff_top_fs, eff_sub_fs, eff_sum_fs = resolve_font_sizes(
+        fmt_slug, top_fontsize, sub_fontsize, sum_fontsize
+    )
 
     if fmt_slug == "REEL":
         target_w, target_h = REEL_WIDTH, REEL_HEIGHT
@@ -730,13 +845,16 @@ def build_overlay_filter_complex(
         line_gap_top = 10
         line_gap_sub = 10
         max_line_w = max(240, target_w - (margin_x * 2) - (logo_w + 24 if has_logo else 0))
-        line_w, _, _ = compute_dynamic_line_width(
+        line_w, _, _, _ = compute_dynamic_line_width(
             top_text=top_text,
             dynamic_text=dynamic_text,
+            summary_text=clean_sum,
             top_font_path=top_font_path,
             sub_font_path=sub_font_path,
+            sum_font_path=sum_font_path,
             top_fontsize=eff_top_fs,
             sub_fontsize=eff_sub_fs,
+            sum_fontsize=eff_sum_fs,
             min_width=240,
             max_width=max_line_w,
             extra_padding=16,
@@ -750,13 +868,16 @@ def build_overlay_filter_complex(
         line_gap_top = 8
         line_gap_sub = 10
         max_line_w = max(320, target_w - (margin_x * 2) - (logo_w + 28 if has_logo else 0))
-        line_w, _, _ = compute_dynamic_line_width(
+        line_w, _, _, _ = compute_dynamic_line_width(
             top_text=top_text,
             dynamic_text=dynamic_text,
+            summary_text=clean_sum,
             top_font_path=top_font_path,
             sub_font_path=sub_font_path,
+            sum_font_path=sum_font_path,
             top_fontsize=eff_top_fs,
             sub_fontsize=eff_sub_fs,
+            sum_fontsize=eff_sum_fs,
             min_width=320,
             max_width=max_line_w,
             extra_padding=20,
@@ -791,14 +912,22 @@ def build_overlay_filter_complex(
 
     text_x = margin_x
 
-    if fmt_slug == "REEL":
-        top_y = REEL_THREE_QUARTER_Y
-        line_y = top_y + eff_top_fs + line_gap_top
-        sub_y = line_y + line_h + line_gap_sub
-    else:
-        sub_y = max(logo_margin_y, target_h - logo_margin_y - eff_sub_fs)
-        line_y = max(logo_margin_y, sub_y - line_gap_sub - line_h)
-        top_y = max(logo_margin_y, line_y - line_gap_top - eff_top_fs)
+    layout_y = compute_overlay_vertical_layout(
+        fmt_slug=fmt_slug,
+        target_h=target_h,
+        margin_y=logo_margin_y,
+        top_fontsize=eff_top_fs,
+        sub_fontsize=eff_sub_fs,
+        sum_fontsize=eff_sum_fs,
+        line_h=line_h,
+        line_gap_top=line_gap_top,
+        line_gap_sub=line_gap_sub,
+        has_summary=has_summary,
+    )
+    top_y = layout_y["top_y"]
+    line_y = layout_y["line_y"]
+    sub_y = layout_y["sub_y"]
+    sum_y = layout_y["sum_y"]
 
     top_start_x = -line_w if title_eff in ("slide_left", "fade_slide_left") else target_w + 40
     top_start_y = -eff_top_fs - 20 if title_eff == "slide_down" else target_h + 20
@@ -826,6 +955,19 @@ def build_overlay_filter_complex(
         duration_sec=duration_sec,
     )
 
+    sum_start_x = -line_w if sum_eff in ("slide_left", "fade_slide_left") else target_w + 40
+    sum_start_y = -eff_sum_fs - 20 if sum_eff == "slide_down" else target_h + 20
+    sum_x_expr, sum_y_expr, sum_alpha = build_motion_expressions(
+        effect=sum_eff,
+        target_x=text_x,
+        target_y=sum_y,
+        start_x=sum_start_x,
+        start_y=sum_start_y,
+        trans_time=trans_time,
+        hold_end=hold_end,
+        duration_sec=duration_sec,
+    )
+
     if not skip_top_drawtext:
         filters.append(
             f"{cur_label}drawtext=text='{escaped_top}'{top_font_opt}:fontcolor=white:fontsize={eff_top_fs}:"
@@ -847,6 +989,14 @@ def build_overlay_filter_complex(
             f"x='{sub_x_expr}':y='{sub_y_expr}':alpha='{sub_alpha}':enable='between(t\\,0\\,{duration_sec})'[v_sub]"
         )
         cur_label = "[v_sub]"
+
+    if has_summary and not skip_sum_drawtext:
+        filters.append(
+            f"{cur_label}drawtext=text='{escaped_sum}'{sum_font_opt}:fontcolor=white:fontsize={eff_sum_fs}:"
+            f"shadowcolor=black@0.85:shadowx=2:shadowy=2:"
+            f"x='{sum_x_expr}':y='{sum_y_expr}':alpha='{sum_alpha}':enable='between(t\\,0\\,{duration_sec})'[v_sum]"
+        )
+        cur_label = "[v_sum]"
 
     if pil_anim_input_idx is not None and pil_anim_duration_sec > 0:
         filters.append(
@@ -967,13 +1117,16 @@ def main() -> None:
     parser.add_argument("--base-dir", default=".")
     parser.add_argument("--tipo", default=DEFAULT_TOP_TEXT)
     parser.add_argument("--sottotitolo", default=DEFAULT_SUB_TEXT)
+    parser.add_argument("--sommario", default=DEFAULT_SUMMARY_TEXT)
     parser.add_argument("--formato", default="1080P")
     parser.add_argument("--duration", type=float, default=TEXT_DISPLAY_DURATION_SEC)
     parser.add_argument("--line-color", default=DEFAULT_LINE_COLOR)
     parser.add_argument("--title-effect", default=DEFAULT_TITLE_EFFECT, choices=TEXT_EFFECT_CHOICES)
     parser.add_argument("--subtitle-effect", default=DEFAULT_SUBTITLE_EFFECT, choices=TEXT_EFFECT_CHOICES)
+    parser.add_argument("--summary-effect", default=DEFAULT_SUMMARY_EFFECT, choices=TEXT_EFFECT_CHOICES)
     parser.add_argument("--title-fontsize", type=int, default=0)
     parser.add_argument("--subtitle-fontsize", type=int, default=0)
+    parser.add_argument("--summary-fontsize", type=int, default=0)
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
 
@@ -984,23 +1137,27 @@ def main() -> None:
 
     top_text = (args.tipo or DEFAULT_TOP_TEXT).strip() or DEFAULT_TOP_TEXT
     dynamic_text = (args.sottotitolo or DEFAULT_SUB_TEXT).strip() or DEFAULT_SUB_TEXT
+    summary_text = (args.sommario or "").strip()
+    has_summary = bool(summary_text)
     tipo_slug = sanitize_slug(top_text)
     fmt_slug = normalize_format(args.formato)
     display_sec = max(1.0, float(args.duration))
     line_color = args.line_color or DEFAULT_LINE_COLOR
     title_effect = normalize_text_effect(args.title_effect, DEFAULT_TITLE_EFFECT)
     subtitle_effect = normalize_text_effect(args.subtitle_effect, DEFAULT_SUBTITLE_EFFECT)
-    top_fontsize, sub_fontsize = resolve_font_sizes(
+    summary_effect = normalize_text_effect(args.summary_effect, DEFAULT_SUMMARY_EFFECT)
+    top_fontsize, sub_fontsize, sum_fontsize = resolve_font_sizes(
         fmt_slug,
         title_fontsize=args.title_fontsize,
         subtitle_fontsize=args.subtitle_fontsize,
+        summary_fontsize=args.summary_fontsize,
     )
 
     logger.info(
         f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | top_text='{top_text}' | sottotitolo='{dynamic_text}' | "
-        f"formato='{fmt_slug}' | duration={display_sec}s | line_color='{line_color}' | "
-        f"title_effect='{title_effect}' | subtitle_effect='{subtitle_effect}' | "
-        f"title_fontsize={top_fontsize} | subtitle_fontsize={sub_fontsize}"
+        f"sommario='{summary_text}' | formato='{fmt_slug}' | duration={display_sec}s | line_color='{line_color}' | "
+        f"title_effect='{title_effect}' | subtitle_effect='{subtitle_effect}' | summary_effect='{summary_effect}' | "
+        f"title_fontsize={top_fontsize} | subtitle_fontsize={sub_fontsize} | summary_fontsize={sum_fontsize}"
     )
 
     ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=True)
@@ -1016,7 +1173,7 @@ def main() -> None:
         sys.exit(1)
 
     fade_flag, music_flag, effect_slug = parse_video_flags(in_video, tipo_raw=top_text)
-    logo_path, raw_title_font, raw_sub_font = find_extra_assets(dirs["extra"])
+    logo_path, raw_title_font, raw_sub_font, raw_sum_font = find_extra_assets(dirs["extra"])
     has_logo = logo_path is not None
 
     stage_name = build_stage_name(
@@ -1035,7 +1192,8 @@ def main() -> None:
 
     logger.info(
         f"[{SCRIPT_NAME}] Input='{in_video}' | fade={fade_flag} | music={music_flag} | effect='{effect_slug}' | "
-        f"logo='{logo_path}' | font_title='{raw_title_font}' | font_sub_title='{raw_sub_font}' | out='{out_file}'"
+        f"logo='{logo_path}' | font_title='{raw_title_font}' | font_sub_title='{raw_sub_font}' | "
+        f"font_summary='{raw_sum_font}' | out='{out_file}'"
     )
 
     azione = gestione_file_esistente(out_file, args.auto, logger)
@@ -1049,11 +1207,14 @@ def main() -> None:
 
     runtime_title_font: Path | None = None
     runtime_sub_font: Path | None = None
+    runtime_sum_font: Path | None = None
     try:
         runtime_title_font = prepare_runtime_font(raw_title_font, dirs["tmp"], "font_title", pid, logger)
         runtime_sub_font = prepare_runtime_font(raw_sub_font, dirs["tmp"], "font_sub_title", pid, logger)
+        runtime_sum_font = prepare_runtime_font(raw_sum_font, dirs["tmp"], "font_summary", pid, logger) if has_summary else None
         top_font_escaped = escape_drawtext_fontfile(runtime_title_font) if runtime_title_font else None
         sub_font_escaped = escape_drawtext_fontfile(runtime_sub_font) if runtime_sub_font else None
+        sum_font_escaped = escape_drawtext_fontfile(runtime_sum_font) if runtime_sum_font else None
 
         target_w, target_h = (REEL_WIDTH, REEL_HEIGHT) if fmt_slug == "REEL" else (FHD_WIDTH, FHD_HEIGHT)
         logo_target_w = REEL_LOGO_WIDTH if fmt_slug == "REEL" else FHD_LOGO_WIDTH
@@ -1065,59 +1226,83 @@ def main() -> None:
 
         if fmt_slug == "REEL":
             margin_x = REEL_LOGO_MARGIN_X
+            logo_margin_y = REEL_LOGO_MARGIN_Y
             logo_w = REEL_LOGO_WIDTH
             line_h = 3
             line_gap_top = 10
             line_gap_sub = 10
             max_line_w = max(240, target_w - (margin_x * 2) - (logo_w + 24 if has_logo else 0))
-            line_w, top_measured_w, sub_measured_w = compute_dynamic_line_width(
+            line_w, top_measured_w, sub_measured_w, sum_measured_w = compute_dynamic_line_width(
                 top_text=top_text,
                 dynamic_text=dynamic_text,
+                summary_text=summary_text,
                 top_font_path=runtime_title_font,
                 sub_font_path=runtime_sub_font,
+                sum_font_path=runtime_sum_font,
                 top_fontsize=top_fontsize,
                 sub_fontsize=sub_fontsize,
+                sum_fontsize=sum_fontsize,
                 min_width=240,
                 max_width=max_line_w,
                 extra_padding=16,
             )
-            top_y = REEL_THREE_QUARTER_Y
-            line_y = top_y + top_fontsize + line_gap_top
-            sub_y = line_y + line_h + line_gap_sub
         else:
             margin_x = FHD_LOGO_MARGIN_X
+            logo_margin_y = FHD_LOGO_MARGIN_Y
             logo_w = FHD_LOGO_WIDTH
             line_h = 4
             line_gap_top = 8
             line_gap_sub = 10
             max_line_w = max(320, target_w - (margin_x * 2) - (logo_w + 28 if has_logo else 0))
-            line_w, top_measured_w, sub_measured_w = compute_dynamic_line_width(
+            line_w, top_measured_w, sub_measured_w, sum_measured_w = compute_dynamic_line_width(
                 top_text=top_text,
                 dynamic_text=dynamic_text,
+                summary_text=summary_text,
                 top_font_path=runtime_title_font,
                 sub_font_path=runtime_sub_font,
+                sum_font_path=runtime_sum_font,
                 top_fontsize=top_fontsize,
                 sub_fontsize=sub_fontsize,
+                sum_fontsize=sum_fontsize,
                 min_width=320,
                 max_width=max_line_w,
                 extra_padding=20,
             )
-            sub_y = max(FHD_LOGO_MARGIN_Y, target_h - FHD_LOGO_MARGIN_Y - sub_fontsize)
-            line_y = max(FHD_LOGO_MARGIN_Y, sub_y - line_gap_sub - line_h)
-            top_y = max(FHD_LOGO_MARGIN_Y, line_y - line_gap_top - top_fontsize)
+
+        layout_y = compute_overlay_vertical_layout(
+            fmt_slug=fmt_slug,
+            target_h=target_h,
+            margin_y=logo_margin_y,
+            top_fontsize=top_fontsize,
+            sub_fontsize=sub_fontsize,
+            sum_fontsize=sum_fontsize,
+            line_h=line_h,
+            line_gap_top=line_gap_top,
+            line_gap_sub=line_gap_sub,
+            has_summary=has_summary,
+        )
+        top_y = layout_y["top_y"]
+        line_y = layout_y["line_y"]
+        sub_y = layout_y["sub_y"]
+        sum_y = layout_y["sum_y"]
 
         use_pil_top = (title_effect == "a_blocchi")
         use_pil_sub = (subtitle_effect == "a_blocchi")
+        use_pil_sum = has_summary and (summary_effect == "a_blocchi")
         pil_pattern: Path | None = None
 
-        if use_pil_top or use_pil_sub:
+        if use_pil_top or use_pil_sub or use_pil_sum:
             top_block_w = max(180, min(max_line_w, top_measured_w + 28))
             top_block_h = top_fontsize + 12
             top_block_y = max(0, top_y - 4)
 
             sub_block_w = max(200, min(max_line_w, sub_measured_w + 28))
-            sub_block_h = int(round(sub_fontsize * 2.15))
+            sub_block_h = int(round(sub_fontsize * 1.45)) if has_summary else int(round(sub_fontsize * 2.15))
             sub_block_y = max(0, sub_y - 4)
+
+            sum_block_w = max(180, min(max_line_w, sum_measured_w + 28))
+            sum_block_h = int(round(sum_fontsize * 1.45))
+            sum_block_y = max(0, sum_y - 4)
 
             pil_pattern = generate_blocks_reveal_sequence(
                 out_frames_dir=pil_frames_dir,
@@ -1143,34 +1328,50 @@ def main() -> None:
                 sub_block_w=sub_block_w,
                 sub_block_h=sub_block_h,
                 sub_block_y=sub_block_y,
+                sum_enabled=use_pil_sum,
+                sum_text=summary_text,
+                sum_font_path=runtime_sum_font,
+                sum_fontsize=sum_fontsize,
+                sum_x=margin_x,
+                sum_y=sum_y,
+                sum_block_w=sum_block_w,
+                sum_block_h=sum_block_h,
+                sum_block_y=sum_block_y,
                 logger=logger,
             )
             if pil_pattern is None:
                 use_pil_top = False
                 use_pil_sub = False
+                use_pil_sum = False
 
         filter_complex, v_out_label = build_overlay_filter_complex(
             fmt_slug=fmt_slug,
             top_text=top_text,
             dynamic_text=dynamic_text,
+            summary_text=summary_text,
             has_logo=has_logo,
             logo_h=logo_h,
             top_fontfile_escaped=top_font_escaped,
             sub_fontfile_escaped=sub_font_escaped,
+            sum_fontfile_escaped=sum_font_escaped,
             already_normalized=already_norm,
             duration_sec=display_sec,
             line_color=line_color,
             top_font_path=runtime_title_font,
             sub_font_path=runtime_sub_font,
+            sum_font_path=runtime_sum_font,
             title_effect=title_effect,
             subtitle_effect=subtitle_effect,
+            summary_effect=summary_effect,
             top_fontsize=top_fontsize,
             sub_fontsize=sub_fontsize,
+            sum_fontsize=sum_fontsize,
             logo_opacity=LOGO_OPACITY,
             pil_anim_input_idx=(2 if has_logo else 1) if pil_pattern else None,
             pil_anim_duration_sec=display_sec if pil_pattern else 0.0,
             skip_top_drawtext=use_pil_top,
             skip_sub_drawtext=use_pil_sub,
+            skip_sum_drawtext=use_pil_sum,
         )
 
         cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(in_video)]
@@ -1269,7 +1470,7 @@ def main() -> None:
         size_mb = out_file.stat().st_size / (1024 * 1024)
         logger.info(f"[{SCRIPT_NAME}] Completato con successo: '{out_file}' ({size_mb:.2f} MB)")
     finally:
-        cleanup_temp_paths([tmp_out_file, runtime_title_font, runtime_sub_font], logger)
+        cleanup_temp_paths([tmp_out_file, runtime_title_font, runtime_sub_font, runtime_sum_font], logger)
         shutil.rmtree(pil_frames_dir, ignore_errors=True)
 
 

@@ -18,6 +18,7 @@ NO_MUSIC_TYPES = {"GAMEDAY", "FRIENDLY MATCH"}
 
 DEFAULT_TOP_TEXT = "HIGHLIGHTS"
 DEFAULT_SUB_TEXT = "CAMPIONATO - TEAM vs TEAM"
+DEFAULT_SUMMARY_TEXT = ""
 DEFAULT_FORMAT = "1080P"
 ALLOWED_FORMATS = ("1080P", "REEL")
 
@@ -252,8 +253,8 @@ def detect_gpu_and_encoder(requested_device: str = "auto", logger: logging.Logge
     }
     if logger:
         logger.info(
-            f"[BAHS-CORE][GPU] req=\'{requested_device}\' | cuda_count={cuda_count} | "
-            f"devices={selected_devices} | ff_encoder=\'{ff_encoder}\'"
+            f"[BAHS-CORE][GPU] req='{requested_device}' | cuda_count={cuda_count} | "
+            f"devices={selected_devices} | ff_encoder='{ff_encoder}'"
         )
     return info
 
@@ -290,11 +291,9 @@ def build_effect_slug(transition: str | None = None, flash: bool = False, fade: 
 def clean_stage_stem(stem: str, tipo_slug: str | None = None, fmt_slug: str | None = None) -> str:
     """Rimuove suffissi di fase ripetuti, marcatori .part/PID e prefissi duplicati per ottenere una base pulita."""
     s = (stem or "").strip()
-    # Rimuove eventuali suffissi .part o _<pid>.part o _<pid>
     s = re.sub(r"(?:_\d+)?\.part$", "", s, flags=re.IGNORECASE)
     s = re.sub(r"_\d+$", "", s)
 
-    # Ripulisce catene ripetute di suffissi di stadio (_with_..._music_text_logo) o _merged_orig
     while True:
         prev = s
         s = re.sub(
@@ -312,7 +311,6 @@ def clean_stage_stem(stem: str, tipo_slug: str | None = None, fmt_slug: str | No
     if tipo_slug:
         t_clean = sanitize_slug(tipo_slug)
         fmt_clean = normalize_format(fmt_slug) if fmt_slug else ""
-        # Se s inizia con <tipo_slug>_<fmt>_... ripete il prefisso, lo accorcia all'occorrenza se è un loop
         if fmt_clean:
             dup_prefix = f"{t_clean}_{fmt_clean}_"
             while s.lower().startswith((dup_prefix + dup_prefix).lower()):
@@ -332,7 +330,6 @@ def build_stage_name(
     t_slug = sanitize_slug(tipo_slug)
     f_slug = normalize_format(fmt_slug)
 
-    # Evita che t_slug contenga già il suffisso _1080P o _REEL duplicato in coda
     t_slug = re.sub(r"_(?:1080P|REEL)$", "", t_slug, flags=re.IGNORECASE).strip("_") or sanitize_slug(tipo_slug)
 
     if not fade:
@@ -340,14 +337,12 @@ def build_stage_name(
     else:
         raw_eff = clean_stage_stem(effect_slug or "fade")
         eff = sanitize_slug(raw_eff, fallback="fade").lower()
-        # Rimuove eventuali frammenti di fase accidentalmente inclusi in effect_slug
         eff = re.sub(r"^(?:with_)?", "", eff)
         eff = re.sub(r"(?:_(?:music|text|logo|merged_orig|1080p|reel))+$", "", eff, flags=re.IGNORECASE).strip("_")
         if not eff:
             eff = "fade"
 
     parts = [t_slug, f_slug, "with", eff]
-    # Aggiunge i flag in ordine deterministico e senza duplicati
     for flag_active, flag_name in ((bool(music), "music"), (bool(text), "text"), (bool(logo), "logo")):
         if flag_active and parts[-1] != flag_name and flag_name not in parts[4:]:
             parts.append(flag_name)
@@ -556,12 +551,12 @@ def sync_generic_timestamps(
         return dst_txt
     if not overwrite_generic and has_valid_timestamps(dst_txt):
         if logger:
-            logger.info(f"[BAHS-CORE] Mantenuto file timestamp generico esistente \'{dst_txt}\'.")
+            logger.info(f"[BAHS-CORE] Mantenuto file timestamp generico esistente '{dst_txt}'.")
         return dst_txt
     if src_txt.is_file() and src_txt.stat().st_size > 0:
         shutil.copy2(src_txt, dst_txt)
         if logger:
-            logger.info(f"[BAHS-CORE] Sincronizzato \'{src_txt}\' -> \'{dst_txt}\'.")
+            logger.info(f"[BAHS-CORE] Sincronizzato '{src_txt}' -> '{dst_txt}'.")
     return dst_txt
 
 
@@ -590,4 +585,4 @@ def cleanup_temp_paths(paths: list[Path], logger: logging.Logger | None = None) 
                 shutil.rmtree(p, ignore_errors=True)
         except Exception as exc:
             if logger:
-                logger.warning(f"[BAHS-CORE] Pulizia temporanea fallita per \'{p}\': {exc}")
+                logger.warning(f"[BAHS-CORE] Pulizia temporanea fallita per '{p}': {exc}")
