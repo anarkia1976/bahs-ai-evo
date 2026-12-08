@@ -1777,6 +1777,67 @@ class BahsGuiApp(BaseWindow):
             msg += f" Saltato log attivo: {self.gui_log_file.name}."
         self._append_log(msg + "\n")
 
+    def _is_timestamp_txt_file(self, path: Path) -> bool:
+        if not path.is_file() or path.suffix.lower() != ".txt":
+            return False
+        name_low = path.name.lower()
+        return name_low == "timestamps.txt" or "timestamp" in name_low
+
+    def _clean_workspace_dirs_keep_timestamps(self) -> None:
+        if self.worker_thread and self.worker_thread.is_alive():
+            messagebox.showwarning(
+                "Elaborazione in corso",
+                "Attendi o interrompi l'esecuzione corrente prima di pulire le cartelle.",
+            )
+            return
+
+        root = Path(self.base_dir_var.get().strip() or ".").resolve()
+        ensure_project_dirs(root, include_model_dir=True)
+
+        confirm = messagebox.askyesno(
+            "Pulizia cartelle (but not timestamps)",
+            f"Vuoi svuotare le cartelle di lavoro (TMP/, OUT/, FINAL/, LOG/) in:\n{root}\n\n"
+            "Verranno mantenuti i file .txt relativi ai timestamp, oltre a IN/ e EXTRA/.",
+        )
+        if not confirm:
+            return
+
+        active_log_resolved = self.gui_log_file.resolve() if self.gui_log_file is not None else None
+        skipped_active_log = False
+        kept_ts: list[str] = []
+        targets = ["TMP", "OUT", "FINAL", "LOG"]
+        cleaned_count = 0
+
+        for sub in targets:
+            d = root / sub
+            if not d.is_dir():
+                d.mkdir(parents=True, exist_ok=True)
+                continue
+            for item in d.iterdir():
+                try:
+                    if active_log_resolved is not None and item.resolve() == active_log_resolved:
+                        skipped_active_log = True
+                        continue
+                    if self._is_timestamp_txt_file(item):
+                        kept_ts.append(f"{sub}/{item.name}")
+                        continue
+                    if item.is_dir():
+                        shutil.rmtree(item)
+                    else:
+                        item.unlink()
+                    cleaned_count += 1
+                except Exception as exc:
+                    self._append_log(f"[CLEAN][WARN] Impossibile rimuovere {item.name}: {exc}\n")
+            d.mkdir(parents=True, exist_ok=True)
+
+        msg = (
+            f"[CLEAN] Pulizia completata mantenendo i timestamp "
+            f"({cleaned_count} elementi rimossi, {len(kept_ts)} file timestamp preservati)."
+        )
+        if skipped_active_log and self.gui_log_file is not None:
+            msg += f" Saltato log attivo: {self.gui_log_file.name}."
+        self._append_log(msg + "\n")
+
     def _find_extra_logo(self, base_dir: Path) -> Path | None:
         extra_dir = base_dir / "EXTRA"
         if not extra_dir.is_dir():
@@ -2487,6 +2548,14 @@ class BahsGuiApp(BaseWindow):
             bootstyle="secondary-outline",
             icon_name="description",
             icon_color="#94a3b8",
+        ).pack(side=LEFT, padx=(0, 4))
+        self._btn(
+            action_bar,
+            "Pulisci Cartelle (but not timestamps)",
+            self._clean_workspace_dirs_keep_timestamps,
+            bootstyle="warning-outline",
+            icon_name="auto_delete",
+            icon_color="#f59e0b",
         ).pack(side=LEFT, padx=(0, 4))
         self._btn(
             action_bar,
