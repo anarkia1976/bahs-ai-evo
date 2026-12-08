@@ -7,6 +7,7 @@ import queue
 import shutil
 import threading
 import subprocess
+import logging
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
@@ -3071,14 +3072,42 @@ class BahsGuiApp(BaseWindow):
         self.log_text.configure(state=DISABLED)
         if not (self.worker_thread and self.worker_thread.is_alive()):
             self._set_status_state("pronto")
-        self._append_log("[GUI] Log pulito.\n")
+
+        root = Path(self.base_dir_var.get().strip() or ".").resolve()
+        log_dir = root / "LOG"
+        log_dir.mkdir(parents=True, exist_ok=True)
+
+        # Chiude eventuale handler di logging precedente prima di rimuovere i file
+        for h in list(logging.getLogger("BAHS_GUI").handlers):
+            try:
+                h.close()
+                logging.getLogger("BAHS_GUI").removeHandler(h)
+            except Exception:
+                pass
+
+        removed_files = 0
+        failed_files: list[str] = []
+        for item in log_dir.iterdir():
+            try:
+                if item.is_dir():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+                removed_files += 1
+            except Exception as exc:
+                failed_files.append(f"{item.name} ({exc})")
+
+        self.gui_log_file = None
+        self._append_log(f"[GUI] Log pulito ({removed_files} file/elementi rimossi da LOG/).\n")
+        for err in failed_files:
+            self._append_log(f"[GUI][WARN] Impossibile rimuovere {err}\n")
+
         try:
-            root = Path(self.base_dir_var.get().strip() or ".").resolve()
-            logger, log_file = setup_step_logger(root / "LOG", "BAHS_GUI")
+            logger, log_file = setup_step_logger(log_dir, "BAHS_GUI")
             self.gui_log_file = log_file
             logger.info("[BAHS_GUI] Log pulito dall'utente.")
         except Exception as exc:
-            self._append_log(f"[GUI][WARN] Impossibile scrivere l'evento su file di log: {exc}\n")
+            self._append_log(f"[GUI][WARN] Impossibile ricreare il file di log: {exc}\n")
 
     def _append_log(self, text: str) -> None:
         self.log_queue.put(text)
