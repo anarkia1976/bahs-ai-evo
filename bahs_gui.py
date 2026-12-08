@@ -257,6 +257,12 @@ class TransitionPreviewBox(ttk.Frame):
         border_col = "#3e444a" if HAS_TTKB else "#94a3b8"
         bg_col = "#0f172a" if HAS_TTKB else "#1e293b"
 
+        parent_bg = "#22252a" if HAS_TTKB else parent.cget("background")
+        try:
+            parent_bg = parent.winfo_toplevel()._get_panel_bg(parent)
+        except Exception:
+            pass
+
         self.canvas = tk.Canvas(
             self,
             width=self.w,
@@ -273,7 +279,7 @@ class TransitionPreviewBox(ttk.Frame):
             text="",
             font=("Segoe UI", 7, "bold"),
             fg="#94a3b8" if HAS_TTKB else "#475569",
-            bg="#22252a" if HAS_TTKB else self.cget("background"),
+            bg=parent_bg,
         )
         self.caption_lbl.pack(pady=(2, 0))
 
@@ -1246,7 +1252,7 @@ class BahsGuiApp(BaseWindow):
         return btn
 
     def _make_step_badge(self, parent, code: str, color: str) -> tk.Canvas:
-        bg_panel = "#22252a" if HAS_TTKB else parent.cget("background")
+        bg_panel = self._get_panel_bg(parent)
         canvas = tk.Canvas(
             parent,
             width=30,
@@ -1524,12 +1530,13 @@ class BahsGuiApp(BaseWindow):
 
         if has_desc:
             desc_color = "#9aa5b4" if HAS_TTKB else "#666666"
+            bg_col = self._get_panel_bg(text_col)
             desc_lbl = tk.Label(
                 text_col,
                 text=desc,
                 font=("Segoe UI", 8),
                 fg=desc_color,
-                bg="#22252a" if HAS_TTKB else text_col.cget("background"),
+                bg=bg_col,
                 anchor=W,
                 justify=LEFT,
             )
@@ -1545,7 +1552,7 @@ class BahsGuiApp(BaseWindow):
         guide_frame = ttk.Frame(parent)
         guide_frame.pack(fill=X, padx=(38, 0), pady=(5, 0))
         fg_col = "#9aa5b4" if HAS_TTKB else "#555555"
-        bg_col = "#22252a" if HAS_TTKB else guide_frame.cget("background")
+        bg_col = self._get_panel_bg(guide_frame)
         labels: list[tk.Label] = []
         for label, desc, allowed in items:
             line = tk.Label(
@@ -2576,12 +2583,13 @@ class BahsGuiApp(BaseWindow):
             title_lbl.grid(row=0, column=1, sticky=W)
 
             desc_color = "#9aa5b4" if HAS_TTKB else "#666666"
+            desc_bg = self._get_panel_bg(row_frame)
             desc_lbl = tk.Label(
                 row_frame,
                 text=desc,
                 font=("Segoe UI", 8),
                 fg=desc_color,
-                bg="#22252a" if HAS_TTKB else row_frame.cget("background"),
+                bg=desc_bg,
                 anchor=W,
             )
             desc_lbl.grid(row=1, column=1, sticky=EW)
@@ -2925,8 +2933,14 @@ class BahsGuiApp(BaseWindow):
 
             ttk.Label(info_col, text=title, font=("Segoe UI", 9, "bold")).pack(anchor=W)
 
-            status_lbl = ttk.Label(info_col, text="Attuale: -", font=("Segoe UI", 8))
-            status_lbl.configure(foreground=muted_color)
+            status_lbl = tk.Label(
+                info_col,
+                text="Attuale: -",
+                font=("Segoe UI", 8),
+                fg=muted_color,
+                bg=self._get_panel_bg(info_col),
+                anchor=W,
+            )
             status_lbl.pack(anchor=W, pady=(1, 0))
             setattr(self, lbl_attr, status_lbl)
 
