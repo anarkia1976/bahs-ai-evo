@@ -1389,15 +1389,10 @@ class BahsGuiApp(BaseWindow):
     ) -> str:
         base_label = STATUS_STYLES.get(state, STATUS_STYLES["pronto"])["label"]
         if current_step is not None and total_steps is not None and total_steps > 0:
-            text = f"{base_label} - Step {current_step}/{total_steps}"
-        elif total_steps is not None and total_steps > 0:
-            text = f"{base_label} - {total_steps} step"
-        else:
-            text = base_label
-
-        if progress_pct is not None:
-            text = f"{text} ({progress_pct}%)"
-        return text
+            return f"{base_label} - Step {current_step}/{total_steps}"
+        if total_steps is not None and total_steps > 0:
+            return f"{base_label} - {total_steps} step"
+        return base_label
 
     def _set_status_state(
         self,
@@ -2419,7 +2414,7 @@ class BahsGuiApp(BaseWindow):
         self.logo_preview_lbl.grid(row=0, column=1, sticky=NS)
 
         notebook = ttk.Notebook(main_pad)
-        notebook.pack(fill=X, expand=False, pady=(0, 8))
+        notebook.pack(fill=BOTH, expand=True, pady=(0, 8))
 
         tab_pipe = ttk.Frame(notebook, padding=8)
         tab_adv = ttk.Frame(notebook, padding=8)
@@ -2438,7 +2433,7 @@ class BahsGuiApp(BaseWindow):
         self._build_assets_tab(tab_assets)
 
         action_bar = ttk.Frame(main_pad)
-        action_bar.pack(fill=X, pady=(0, 8))
+        action_bar.pack(fill=X, pady=(0, 2))
 
         self.btn_run_all = self._btn(
             action_bar,
@@ -2525,33 +2520,6 @@ class BahsGuiApp(BaseWindow):
         )
         self.status_text_lbl.pack(side=LEFT)
 
-        log_box = ttk.LabelFrame(main_pad, text="  Output Elaborazione  ", padding=8)
-        log_box.pack(fill=BOTH, expand=True)
-
-        bg_log = "#0d1117" if HAS_TTKB else "#111111"
-        fg_log = "#e6edf3" if HAS_TTKB else "#f0f0f0"
-
-        self.log_text = tk.Text(
-            log_box,
-            height=6,
-            wrap=tk.NONE,
-            font=("Consolas", 9),
-            bg=bg_log,
-            fg=fg_log,
-            insertbackground=fg_log,
-            relief=tk.FLAT,
-            state=DISABLED,
-        )
-        y_scroll = ttk.Scrollbar(log_box, orient=tk.VERTICAL, command=self.log_text.yview)
-        x_scroll = ttk.Scrollbar(log_box, orient=tk.HORIZONTAL, command=self.log_text.xview)
-        self.log_text.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
-
-        self.log_text.grid(row=0, column=0, sticky="nsew")
-        y_scroll.grid(row=0, column=1, sticky=NS)
-        x_scroll.grid(row=1, column=0, sticky=EW)
-        log_box.rowconfigure(0, weight=1)
-        log_box.columnconfigure(0, weight=1)
-
     def _build_pipeline_tab(self, parent: ttk.Frame) -> None:
         cfg = ttk.LabelFrame(parent, text="  Parametri Incontro  ", padding=8)
         cfg.pack(fill=X, pady=(0, 8))
@@ -2593,7 +2561,7 @@ class BahsGuiApp(BaseWindow):
         ttk.Entry(cfg, textvariable=self.sommario_var).grid(row=1, column=3, sticky=EW, padx=(8, 0), pady=3)
 
         steps_box = ttk.LabelFrame(parent, text="  Esecuzione Singolo Step  ", padding=6)
-        steps_box.pack(fill=BOTH, expand=True)
+        steps_box.pack(fill=X, pady=(0, 8))
 
         for idx, (script_name, code, color, title, desc, _is_interactive) in enumerate(ALL_STEP_SCRIPTS):
             r, c = divmod(idx, 2)
@@ -2630,6 +2598,33 @@ class BahsGuiApp(BaseWindow):
 
         steps_box.columnconfigure(0, weight=1, uniform="steps_col")
         steps_box.columnconfigure(1, weight=1, uniform="steps_col")
+
+        log_box = ttk.LabelFrame(parent, text="  Output Elaborazione  ", padding=8)
+        log_box.pack(fill=BOTH, expand=True)
+
+        bg_log = "#0d1117" if HAS_TTKB else "#111111"
+        fg_log = "#e6edf3" if HAS_TTKB else "#f0f0f0"
+
+        self.log_text = tk.Text(
+            log_box,
+            height=9,
+            wrap=tk.NONE,
+            font=("Consolas", 9),
+            bg=bg_log,
+            fg=fg_log,
+            insertbackground=fg_log,
+            relief=tk.FLAT,
+            state=DISABLED,
+        )
+        y_scroll = ttk.Scrollbar(log_box, orient=tk.VERTICAL, command=self.log_text.yview)
+        x_scroll = ttk.Scrollbar(log_box, orient=tk.HORIZONTAL, command=self.log_text.xview)
+        self.log_text.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+
+        self.log_text.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky=NS)
+        x_scroll.grid(row=1, column=0, sticky=EW)
+        log_box.rowconfigure(0, weight=1)
+        log_box.columnconfigure(0, weight=1)
 
     def _build_advanced_tab(self, parent: ttk.Frame) -> None:
         grid_wrap = ttk.Frame(parent)
