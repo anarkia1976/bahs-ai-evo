@@ -60,6 +60,7 @@ REEL_WIDTH = 1080
 REEL_HEIGHT = 1920
 REEL_LOGO_WIDTH = 98
 REEL_LOGO_MARGIN_X = 36
+REEL_TEXT_MARGIN_X = 84
 REEL_LOGO_MARGIN_Y = 120
 REEL_THREE_QUARTER_Y = 1380
 REEL_DEFAULT_TOP_FONTSIZE = 80
@@ -122,6 +123,10 @@ def resolve_font_sizes(
     sub_fs = int(subtitle_fontsize) if subtitle_fontsize and int(subtitle_fontsize) > 0 else default_sub
     sum_fs = int(summary_fontsize) if summary_fontsize and int(summary_fontsize) > 0 else default_sum
     return top_fs, sub_fs, sum_fs
+
+
+def get_text_left_margin(fmt_slug: str) -> int:
+    return REEL_TEXT_MARGIN_X if fmt_slug == "REEL" else FHD_LOGO_MARGIN_X
 
 
 def compute_overlay_vertical_layout(
@@ -835,16 +840,17 @@ def build_overlay_filter_complex(
     eff_top_fs, eff_sub_fs, eff_sum_fs = resolve_font_sizes(
         fmt_slug, top_fontsize, sub_fontsize, sum_fontsize
     )
+    text_x = get_text_left_margin(fmt_slug)
+    right_margin = REEL_LOGO_MARGIN_X if fmt_slug == "REEL" else FHD_LOGO_MARGIN_X
 
     if fmt_slug == "REEL":
         target_w, target_h = REEL_WIDTH, REEL_HEIGHT
         logo_w = REEL_LOGO_WIDTH
-        margin_x = REEL_LOGO_MARGIN_X
         logo_margin_y = REEL_LOGO_MARGIN_Y
         line_h = 3
         line_gap_top = 10
         line_gap_sub = 10
-        max_line_w = max(240, target_w - (margin_x * 2) - (logo_w + 24 if has_logo else 0))
+        max_line_w = max(240, target_w - text_x - right_margin - (logo_w + 24 if has_logo else 0))
         line_w, _, _, _ = compute_dynamic_line_width(
             top_text=top_text,
             dynamic_text=dynamic_text,
@@ -862,12 +868,11 @@ def build_overlay_filter_complex(
     else:
         target_w, target_h = FHD_WIDTH, FHD_HEIGHT
         logo_w = FHD_LOGO_WIDTH
-        margin_x = FHD_LOGO_MARGIN_X
         logo_margin_y = FHD_LOGO_MARGIN_Y
         line_h = 4
         line_gap_top = 8
         line_gap_sub = 10
-        max_line_w = max(320, target_w - (margin_x * 2) - (logo_w + 28 if has_logo else 0))
+        max_line_w = max(320, target_w - text_x - right_margin - (logo_w + 28 if has_logo else 0))
         line_w, _, _, _ = compute_dynamic_line_width(
             top_text=top_text,
             dynamic_text=dynamic_text,
@@ -896,7 +901,7 @@ def build_overlay_filter_complex(
 
     if has_logo:
         effective_logo_h = logo_h if logo_h > 0 else logo_w
-        logo_x = max(0, target_w - margin_x - logo_w)
+        logo_x = max(0, target_w - right_margin - logo_w)
         logo_y = max(0, target_h - logo_margin_y - effective_logo_h)
         logo_in_idx = 1
         if clamped_opacity < 1.0:
@@ -909,8 +914,6 @@ def build_overlay_filter_complex(
         cur_label = "[v_logo]"
     else:
         cur_label = base_label
-
-    text_x = margin_x
 
     layout_y = compute_overlay_vertical_layout(
         fmt_slug=fmt_slug,
@@ -1223,15 +1226,16 @@ def main() -> None:
         total_ms = vid_meta["duration_ms"]
         already_norm = is_video_already_normalized(vid_meta, target_w, target_h)
         logo_h = get_scaled_logo_height(logo_path, logo_target_w) if logo_path else 0
+        text_x = get_text_left_margin(fmt_slug)
+        right_margin = REEL_LOGO_MARGIN_X if fmt_slug == "REEL" else FHD_LOGO_MARGIN_X
 
         if fmt_slug == "REEL":
-            margin_x = REEL_LOGO_MARGIN_X
             logo_margin_y = REEL_LOGO_MARGIN_Y
             logo_w = REEL_LOGO_WIDTH
             line_h = 3
             line_gap_top = 10
             line_gap_sub = 10
-            max_line_w = max(240, target_w - (margin_x * 2) - (logo_w + 24 if has_logo else 0))
+            max_line_w = max(240, target_w - text_x - right_margin - (logo_w + 24 if has_logo else 0))
             line_w, top_measured_w, sub_measured_w, sum_measured_w = compute_dynamic_line_width(
                 top_text=top_text,
                 dynamic_text=dynamic_text,
@@ -1247,13 +1251,12 @@ def main() -> None:
                 extra_padding=16,
             )
         else:
-            margin_x = FHD_LOGO_MARGIN_X
             logo_margin_y = FHD_LOGO_MARGIN_Y
             logo_w = FHD_LOGO_WIDTH
             line_h = 4
             line_gap_top = 8
             line_gap_sub = 10
-            max_line_w = max(320, target_w - (margin_x * 2) - (logo_w + 28 if has_logo else 0))
+            max_line_w = max(320, target_w - text_x - right_margin - (logo_w + 28 if has_logo else 0))
             line_w, top_measured_w, sub_measured_w, sum_measured_w = compute_dynamic_line_width(
                 top_text=top_text,
                 dynamic_text=dynamic_text,
@@ -1314,7 +1317,7 @@ def main() -> None:
                 top_text=top_text,
                 top_font_path=runtime_title_font,
                 top_fontsize=top_fontsize,
-                top_x=margin_x,
+                top_x=text_x,
                 top_y=top_y,
                 top_block_w=top_block_w,
                 top_block_h=top_block_h,
@@ -1323,7 +1326,7 @@ def main() -> None:
                 sub_text=dynamic_text,
                 sub_font_path=runtime_sub_font,
                 sub_fontsize=sub_fontsize,
-                sub_x=margin_x,
+                sub_x=text_x,
                 sub_y=sub_y,
                 sub_block_w=sub_block_w,
                 sub_block_h=sub_block_h,
@@ -1332,7 +1335,7 @@ def main() -> None:
                 sum_text=summary_text,
                 sum_font_path=runtime_sum_font,
                 sum_fontsize=sum_fontsize,
-                sum_x=margin_x,
+                sum_x=text_x,
                 sum_y=sum_y,
                 sum_block_w=sum_block_w,
                 sum_block_h=sum_block_h,
