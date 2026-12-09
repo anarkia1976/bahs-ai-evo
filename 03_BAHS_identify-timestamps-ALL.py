@@ -30,6 +30,7 @@ SCRIPT_NAME = "03_BAHS_identify-timestamps-ALL"
 DEFAULT_SPEED = 1.0
 ALLOWED_CHOICES = (1.0, 2.0, 4.0)
 LARGE_SKIP_FRAMES_THRESHOLD = 6
+JUMP_5MIN_SEC = 300.0
 
 
 def controlla_timestamp_out(out_dir: Path, txt_path: Path, logger: logging.Logger) -> list[str]:
@@ -98,7 +99,14 @@ def draw_overlay(
     total_str = seconds_to_time_str(total_sec)
     progress_text = f"Progresso Elaborazione: {time_str} / {total_str} ({int(progress * 100)}%)"
     put_contrasted_text(frame, progress_text, (bar_x, bar_y - 12), 0.6, (255, 255, 255), 2)
-    put_contrasted_text(frame, "[BARRA SPAZIO]: Canestro | [P]: Pausa | [F/R]: Avanti/Indietro 5s | [Q]: Salva ed Esci", (30, h - 25), 0.6, (0, 255, 255), 2)
+    put_contrasted_text(
+        frame,
+        "[SPAZIO]: Canestro | [P]: Pausa | [F/R]: +/-5s | [G/T]: +/-5m | [Q]: Salva ed Esci",
+        (30, h - 25),
+        0.6,
+        (0, 255, 255),
+        2,
+    )
     return frame
 
 
@@ -331,28 +339,56 @@ def main() -> None:
                     ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
                         cap, current_sec + 5.0, fps, total_frames
                     )
-                    if ok_seek and frame is None:
+                    if not ok_seek or frame is None:
                         break
-                    if ok_seek and frame is not None:
-                        current_frame = frame
-                        current_frame_idx = actual_idx
-                        current_sec = actual_sec
-                        anchor_wall = time.perf_counter()
-                        anchor_vid = current_sec
-                        needs_redraw = True
+                    current_frame = frame
+                    current_frame_idx = actual_idx
+                    current_sec = actual_sec
+                    anchor_wall = time.perf_counter()
+                    anchor_vid = current_sec
+                    needs_redraw = True
                 elif key in (ord("r"), ord("R")):
                     ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
                         cap, current_sec - 5.0, fps, total_frames
                     )
-                    if ok_seek and frame is None:
+                    if not ok_seek or frame is None:
                         break
-                    if ok_seek and frame is not None:
-                        current_frame = frame
-                        current_frame_idx = actual_idx
-                        current_sec = actual_sec
-                        anchor_wall = time.perf_counter()
-                        anchor_vid = current_sec
-                        needs_redraw = True
+                    current_frame = frame
+                    current_frame_idx = actual_idx
+                    current_sec = actual_sec
+                    anchor_wall = time.perf_counter()
+                    anchor_vid = current_sec
+                    needs_redraw = True
+                elif key in (ord("g"), ord("G")):
+                    ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
+                        cap, current_sec + JUMP_5MIN_SEC, fps, total_frames
+                    )
+                    if not ok_seek or frame is None:
+                        break
+                    current_frame = frame
+                    current_frame_idx = actual_idx
+                    current_sec = actual_sec
+                    anchor_wall = time.perf_counter()
+                    anchor_vid = current_sec
+                    needs_redraw = True
+                    logger.info(
+                        f"[{SCRIPT_NAME}] Avanzamento +5m tramite tasto G -> frame {current_frame_idx} ({seconds_to_time_str(current_sec)})."
+                    )
+                elif key in (ord("t"), ord("T")):
+                    ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
+                        cap, current_sec - JUMP_5MIN_SEC, fps, total_frames
+                    )
+                    if not ok_seek or frame is None:
+                        break
+                    current_frame = frame
+                    current_frame_idx = actual_idx
+                    current_sec = actual_sec
+                    anchor_wall = time.perf_counter()
+                    anchor_vid = current_sec
+                    needs_redraw = True
+                    logger.info(
+                        f"[{SCRIPT_NAME}] Riavvolgimento -5m tramite tasto T -> frame {current_frame_idx} ({seconds_to_time_str(current_sec)})."
+                    )
                 elif key == 32:
                     t_str = seconds_to_time_str(current_sec)
                     if t_str not in recorded_times:
