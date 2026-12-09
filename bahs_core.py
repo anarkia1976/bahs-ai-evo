@@ -289,7 +289,7 @@ def build_effect_slug(transition: str | None = None, flash: bool = False, fade: 
 
 
 def clean_stage_stem(stem: str, tipo_slug: str | None = None, fmt_slug: str | None = None) -> str:
-    """Rimuove suffissi di fase ripetuti, marcatori .part/PID e prefissi duplicati per ottenere una base pulita."""
+    """Rimuove marcatori .part/PID, suffissi di fase ripetuti e prefissi duplicati preservando `_with_<effetto>`."""
     s = (stem or "").strip()
     s = re.sub(r"(?:_\d+)?\.part$", "", s, flags=re.IGNORECASE)
     s = re.sub(r"_\d+$", "", s)
@@ -297,13 +297,11 @@ def clean_stage_stem(stem: str, tipo_slug: str | None = None, fmt_slug: str | No
     while True:
         prev = s
         s = re.sub(
-            r"(?:_with_[a-zA-Z0-9_-]+)?(?:_merged_orig)?(?:_(?:music|text|logo))+$",
+            r"(?:_merged_orig)?(?:_(?:music|text|logo))+$",
             "",
             s,
             flags=re.IGNORECASE,
         )
-        s = re.sub(r"_with_[a-zA-Z0-9_-]+$", "", s, flags=re.IGNORECASE)
-        s = re.sub(r"_merged_orig$", "", s, flags=re.IGNORECASE)
         s = re.sub(r"_+", "_", s).strip("_")
         if s == prev:
             break
