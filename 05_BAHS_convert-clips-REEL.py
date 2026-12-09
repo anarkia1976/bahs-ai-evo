@@ -8,6 +8,7 @@ import logging
 import argparse
 import threading
 import subprocess
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -114,6 +115,22 @@ def parse_imgsz_arg(val: str | int | None, fallback: int = DEFAULT_IMGSZ) -> int
         return max(320, min(1920, n))
     except ValueError:
         return fallback
+
+
+def _compress_frame_ranges(frame_indices: list[int]) -> list[str]:
+    if not frame_indices:
+        return []
+    ordered = sorted(set(frame_indices))
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for idx in ordered[1:]:
+        if idx == prev + 1:
+            prev = idx
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+            start = prev = idx
+    ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+    return ranges
 
 
 def _download_from_github_direct(asset_name: str, staged_file: Path, logger: logging.Logger) -> bool:
@@ -425,6 +442,7 @@ def detect_centers_in_clip(
     gap_frames: int,
     fallback_w: int,
     logger: logging.Logger,
+    verbose: bool = False,
 ) -> tuple[list[float], list, int, int, dict]:
     cap = cv2.VideoCapture(str(clip_path))
     if not cap.isOpened():
@@ -437,7 +455,15 @@ def detect_centers_in_clip(
 
     frames_cache: list = []
     raw_ball_centers: dict[int, float] = {}
+    raw_ball_confs: dict[int, float] = {}
     raw_person_centers: dict[int, float] = {}
+    raw_person_counts: dict[int, int] = {}
+
+    if verbose:
+        logger.info(
+            f"[{SCRIPT_NAME}] [VERBOSE] Avvio rilevamento su '{clip_path.name}' "
+            f"(risoluzione={w}x{h}, frame_stimati={total_frames}, conf={conf_thresh}, imgsz={imgsz}, gap_frames={gap_frames})."
+        )
 
     frame_idx = 0
     while True:
@@ -481,9 +507,27 @@ def detect_centers_in_clip(
 
         if best_ball_x is not None:
             raw_ball_centers[frame_idx] = best_ball_x
+            raw_ball_confs[frame_idx] = best_ball_conf
+            if verbose and (frame_idx % 60 == 0 or frame_idx < 10):
+                logger.info(
+                    f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' frame {frame_idx}: "
+                    f"ball_detections=OK (cx={best_ball_x:.1f}, conf={best_ball_conf:.2f})."
+                )
         elif person_xs:
             tot_area = sum(a for _, a in person_xs)
-            raw_person_centers[frame_idx] = sum(x * a for x, a in person_xs) / tot_area
+            p_cx = sum(x * a for x, a in person_xs) / tot_area
+            raw_person_centers[frame_idx] = p_cx
+            raw_person_counts[frame_idx] = len(person_xs)
+            if verbose and (frame_idx % 60 == 0 or frame_idx < 10):
+                logger.info(
+                    f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' frame {frame_idx}: "
+                    f"palla non rilevata -> fallback persone ({len(person_xs)} rilevate, cx={p_cx:.1f})."
+                )
+        elif verbose and (frame_idx % 60 == 0):
+            logger.info(
+                f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' frame {frame_idx}: "
+                f"né palla né persone rilevate."
+            )
 
         frame_idx += 1
 
@@ -493,6 +537,7 @@ def detect_centers_in_clip(
     detected_frames = sorted(raw_ball_centers.keys())
 
     interpolated: dict[int, float] = dict(raw_ball_centers)
+    interpolated_frame_indices: list[int] = []
     for i in range(len(detected_frames) - 1):
         f_start = detected_frames[i]
         f_end = detected_frames[i + 1]
@@ -503,41 +548,320 @@ def detect_centers_in_clip(
             for f_mid in range(f_start + 1, f_end):
                 ratio = (f_mid - f_start) / dist
                 interpolated[f_mid] = x_start + ratio * (x_end - x_start)
+                interpolated_frame_indices.append(f_mid)
 
     centers: list[float] = []
+    frame_sources: list[str] = []
+    person_fallback_used_indices: list[int] = []
+    hold_prev_indices: list[int] = []
+
     for f_i in range(actual_frames):
-        if f_i in interpolated:
+        if f_i in raw_ball_centers:
+            centers.append(raw_ball_centers[f_i])
+            frame_sources.append("BALL")
+        elif f_i in interpolated:
             centers.append(interpolated[f_i])
+            frame_sources.append("INTERPOLATED")
         elif f_i in raw_person_centers:
             centers.append(raw_person_centers[f_i])
+            person_fallback_used_indices.append(f_i)
+            frame_sources.append("PERSON_FALLBACK")
         elif centers:
             centers.append(centers[-1])
+            hold_prev_indices.append(f_i)
+            frame_sources.append("HOLD_PREV")
         else:
             centers.append(default_cx)
+            hold_prev_indices.append(f_i)
+            frame_sources.append("DEFAULT_CENTER")
+
+    ball_count = len(raw_ball_centers)
+    interp_count = len(interpolated_frame_indices)
+    person_count = len(person_fallback_used_indices)
+    hold_count = len(hold_prev_indices)
+
+    interp_ranges = _compress_frame_ranges(interpolated_frame_indices)
+    person_ranges = _compress_frame_ranges(person_fallback_used_indices)
+    hold_ranges = _compress_frame_ranges(hold_prev_indices)
 
     stats = {
         "frames": actual_frames,
-        "ball_detections": len(raw_ball_centers),
-        "interpolated_frames": max(0, len(interpolated) - len(raw_ball_centers)),
-        "person_fallback_frames": len(raw_person_centers),
+        "width": w,
+        "height": h,
+        "ball_detections": ball_count,
+        "interpolated_frames": interp_count,
+        "person_fallback_frames": person_count,
+        "hold_prev_frames": hold_count,
+        "avg_ball_conf": (sum(raw_ball_confs.values()) / ball_count) if ball_count > 0 else 0.0,
+        "interp_ranges": ", ".join(interp_ranges),
+        "person_ranges": ", ".join(person_ranges),
+        "hold_ranges": ", ".join(hold_ranges),
     }
+
+    if verbose:
+        stats["frame_trace"] = [
+            {
+                "frame": f_i,
+                "source": frame_sources[f_i],
+                "ball_conf": raw_ball_confs.get(f_i),
+                "persons_detected": raw_person_counts.get(f_i, 0),
+                "raw_cx": centers[f_i],
+            }
+            for f_i in range(actual_frames)
+        ]
+
+    ball_pct = (ball_count / max(1, actual_frames)) * 100.0
+    person_pct = (person_count / max(1, actual_frames)) * 100.0
+    interp_pct = (interp_count / max(1, actual_frames)) * 100.0
+
     logger.info(
         f"[{SCRIPT_NAME}] Tracking '{clip_path.name}' ({w}x{h}, {actual_frames}f): "
-        f"palla={stats['ball_detections']}, interp={stats['interpolated_frames']}, persone={stats['person_fallback_frames']}"
+        f"ball_detections={stats['ball_detections']} ({ball_pct:.1f}%), "
+        f"interpolated_frames={stats['interpolated_frames']} ({interp_pct:.1f}%), "
+        f"person_fallback_frames={stats['person_fallback_frames']} ({person_pct:.1f}%), "
+        f"hold_prev_frames={stats['hold_prev_frames']}, "
+        f"avg_ball_conf={stats['avg_ball_conf']:.2f}"
     )
+
+    if person_count > 0 or interp_count > 0 or ball_pct < 40.0:
+        logger.warning(
+            f"[{SCRIPT_NAME}] [CHECK] '{clip_path.name}': rilevamenti diretti palla={ball_count}/{actual_frames}, "
+            f"fallback persone={person_count}, interpolati={interp_count}. "
+            f"Se noti tremolii o scatti quando la palla viene persa per un attimo, scendi verso alpha=0.04-0.05 "
+            f"e verifica quanti rilevamenti della palla (ball_detections) o fallback sulle persone "
+            f"(person_fallback_frames) avvengono nella clip."
+        )
+
+    if verbose:
+        logger.info(
+            f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' riepilogo dettaglio: "
+            f"ball_detections={ball_count}, person_fallback_frames={person_count}, "
+            f"interpolated_frames={interp_count}, hold_prev_frames={hold_count}."
+        )
+        if interp_ranges:
+            logger.info(
+                f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' frame interpolati (intervalli): {', '.join(interp_ranges[:25])}"
+                + (" ..." if len(interp_ranges) > 25 else "")
+            )
+        if person_ranges:
+            logger.info(
+                f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' frame fallback persone (intervalli): {', '.join(person_ranges[:25])}"
+                + (" ..." if len(person_ranges) > 25 else "")
+            )
+        if hold_ranges:
+            logger.info(
+                f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' frame hold ultimo centro (intervalli): {', '.join(hold_ranges[:25])}"
+                + (" ..." if len(hold_ranges) > 25 else "")
+            )
+
     return centers, frames_cache, w, h, stats
 
 
 def smooth_centers(centers: list[float], alpha: float) -> list[float]:
     if not centers:
         return []
-    a = max(0.05, min(1.0, float(alpha)))
+    a = max(0.01, min(1.0, float(alpha)))
     smoothed = [centers[0]]
     cur = centers[0]
     for val in centers[1:]:
         cur = a * val + (1.0 - a) * cur
         smoothed.append(cur)
     return smoothed
+
+
+def export_verbose_troubleshoot_excel(
+    log_dir: Path,
+    all_clip_stats: list[tuple[str, dict]],
+    run_meta: dict,
+    logger: logging.Logger,
+) -> Path | None:
+    if not all_clip_stats:
+        return None
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+    except Exception as exc:
+        logger.warning(
+            f"[{SCRIPT_NAME}] [VERBOSE] Impossibile creare il report Excel (.xlsx): openpyxl non disponibile ({exc})."
+        )
+        return None
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    xlsx_path = log_dir / f"{SCRIPT_NAME}_troubleshoot_{ts}.xlsx"
+
+    wb = Workbook()
+
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True, size=10)
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    warn_fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    alert_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+    ok_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+
+    def _style_header(ws, headers: list[str]) -> None:
+        ws.append(headers)
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        ws.row_dimensions[1].height = 24
+
+    def _auto_fit_columns(ws, max_width: int = 48) -> None:
+        for col in ws.columns:
+            col_letter = get_column_letter(col[0].column)
+            longest = 0
+            for cell in col:
+                val = str(cell.value or "")
+                longest = max(longest, len(val))
+            ws.column_dimensions[col_letter].width = min(max_width, max(12, longest + 3))
+
+    ws_sum = wb.active
+    ws_sum.title = "Riepilogo Clip"
+    sum_headers = [
+        "Clip",
+        "Risoluzione",
+        "FPS",
+        "Frame Totali",
+        "ball_detections",
+        "Palla Diretta (%)",
+        "interpolated_frames",
+        "Interpolati (%)",
+        "person_fallback_frames",
+        "Fallback Persone (%)",
+        "hold_prev_frames",
+        "Conf Media Palla",
+        "Max Salto Raw (px)",
+        "Max Salto Smooth (px)",
+        "Intervalli Interpolati",
+        "Intervalli Fallback Persone",
+        "Intervalli Hold",
+        "Nota Troubleshoot",
+    ]
+    _style_header(ws_sum, sum_headers)
+
+    ws_frames = wb.create_sheet(title="Dettaglio Frame")
+    frame_headers = [
+        "Clip",
+        "Frame",
+        "Tempo (s)",
+        "Sorgente Tracking",
+        "Conf Palla",
+        "Persone Rilevate",
+        "raw_cx (px)",
+        "smoothed_cx (px)",
+        "Delta Raw (px)",
+        "Delta Smooth (px)",
+        "crop_x1 (px)",
+    ]
+    _style_header(ws_frames, frame_headers)
+
+    for clip_name, st in all_clip_stats:
+        total_f = max(1, int(st.get("frames", 1)))
+        fps_val = float(st.get("fps") or 30.0)
+        ball_det = int(st.get("ball_detections", 0))
+        interp_f = int(st.get("interpolated_frames", 0))
+        person_f = int(st.get("person_fallback_frames", 0))
+        hold_f = int(st.get("hold_prev_frames", 0))
+        ball_pct = round((ball_det / total_f) * 100.0, 2)
+        interp_pct = round((interp_f / total_f) * 100.0, 2)
+        person_pct = round((person_f / total_f) * 100.0, 2)
+        max_raw_step = round(float(st.get("max_raw_step_px", 0.0)), 2)
+        max_smooth_step = round(float(st.get("max_smooth_step_px", 0.0)), 2)
+
+        notes: list[str] = []
+        if ball_pct < 40.0:
+            notes.append("Bassa copertura palla: prova --conf 0.22-0.28 o --imgsz 1536")
+        if person_pct > 20.0:
+            notes.append("Alto fallback persone: verifica campo o --conf")
+        if max_raw_step > 180.0 or person_f > 0:
+            notes.append("Se noti tremolii/scatti: scendi verso --alpha 0.04-0.05")
+        if not notes:
+            notes.append("Tracking stabile")
+
+        row_vals = [
+            clip_name,
+            f"{st.get('width', 0)}x{st.get('height', 0)}",
+            round(fps_val, 2),
+            total_f,
+            ball_det,
+            ball_pct,
+            interp_f,
+            interp_pct,
+            person_f,
+            person_pct,
+            hold_f,
+            round(float(st.get("avg_ball_conf", 0.0)), 3),
+            max_raw_step,
+            max_smooth_step,
+            st.get("interp_ranges", ""),
+            st.get("person_ranges", ""),
+            st.get("hold_ranges", ""),
+            " | ".join(notes),
+        ]
+        ws_sum.append(row_vals)
+        cur_row = ws_sum.max_row
+        status_cell = ws_sum.cell(row=cur_row, column=6)
+        if ball_pct < 35.0:
+            status_cell.fill = alert_fill
+        elif ball_pct < 60.0:
+            status_cell.fill = warn_fill
+        else:
+            status_cell.fill = ok_fill
+
+        trace_rows = st.get("frame_trace") or []
+        prev_raw: float | None = None
+        prev_smooth: float | None = None
+        for tr in trace_rows:
+            f_idx = int(tr.get("frame", 0))
+            raw_cx = round(float(tr.get("raw_cx", 0.0)), 2)
+            sm_cx = round(float(tr.get("smoothed_cx", raw_cx)), 2)
+            d_raw = round(abs(raw_cx - prev_raw), 2) if prev_raw is not None else 0.0
+            d_sm = round(abs(sm_cx - prev_smooth), 2) if prev_smooth is not None else 0.0
+            prev_raw = raw_cx
+            prev_smooth = sm_cx
+            src = str(tr.get("source", ""))
+            conf_val = tr.get("ball_conf")
+
+            ws_frames.append([
+                clip_name,
+                f_idx,
+                round(f_idx / max(1.0, fps_val), 3),
+                src,
+                round(float(conf_val), 3) if conf_val is not None else None,
+                int(tr.get("persons_detected", 0)),
+                raw_cx,
+                sm_cx,
+                d_raw,
+                d_sm,
+                int(tr.get("crop_x1", 0)),
+            ])
+            f_row = ws_frames.max_row
+            src_cell = ws_frames.cell(row=f_row, column=4)
+            if src == "PERSON_FALLBACK":
+                src_cell.fill = warn_fill
+            elif src in ("HOLD_PREV", "DEFAULT_CENTER"):
+                src_cell.fill = alert_fill
+            elif src == "BALL":
+                src_cell.fill = ok_fill
+
+    ws_cfg = wb.create_sheet(title="Parametri Run")
+    _style_header(ws_cfg, ["Parametro", "Valore"])
+    for idx_r, (k, v) in enumerate(run_meta.items(), start=2):
+        ws_cfg.append([str(k), str(v)])
+        if idx_r % 2 == 0:
+            ws_cfg.cell(row=idx_r, column=1).fill = zebra_fill
+            ws_cfg.cell(row=idx_r, column=2).fill = zebra_fill
+
+    _auto_fit_columns(ws_sum, max_width=52)
+    _auto_fit_columns(ws_frames, max_width=32)
+    _auto_fit_columns(ws_cfg, max_width=64)
+
+    wb.save(xlsx_path)
+    return xlsx_path
 
 
 def render_reel_clip(
@@ -553,12 +877,19 @@ def render_reel_clip(
     preset: str,
     threads: int,
     logger: logging.Logger,
+    verbose: bool = False,
 ) -> tuple[bool, str]:
     if not frames_cache:
         return False, f"Nessun frame letto in memoria per '{clip_path.name}'."
 
     safe_fps = fps if fps and fps > 1.0 else 30.0
     raw_video_tmp = tmp_out_file.with_name(f"{tmp_out_file.stem}_raw.mp4")
+
+    if verbose:
+        logger.info(
+            f"[{SCRIPT_NAME}] [VERBOSE] Rendering REEL '{clip_path.name}' -> {TARGET_W}x{TARGET_H} @ {safe_fps:.2f}fps "
+            f"(encoder={encoder}, preset={preset}, threads={threads}, has_audio={has_audio})."
+        )
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(raw_video_tmp), fourcc, safe_fps, (TARGET_W, TARGET_H))
@@ -652,6 +983,7 @@ def main() -> None:
     parser.add_argument("--imgsz", default=str(DEFAULT_IMGSZ))
     parser.add_argument("--before", type=float, default=DEFAULT_BEFORE)
     parser.add_argument("--after", type=float, default=DEFAULT_AFTER)
+    parser.add_argument("-v", "--verbose", action="store_true", help="Abilita log diagnostici dettagliati ed esporta report Excel in LOG/")
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
 
@@ -664,6 +996,12 @@ def main() -> None:
     base_dir = Path(args.base_dir).resolve()
     dirs = ensure_project_dirs(base_dir, include_model_dir=True)
     logger, log_file = setup_step_logger(dirs["log"], SCRIPT_NAME)
+    if args.verbose:
+        logger.setLevel(logging.DEBUG)
+        for handler in logger.handlers:
+            if handler.level > logging.DEBUG:
+                handler.setLevel(logging.DEBUG)
+
     res = compute_system_resources(profile="reel")
     gpu_info = detect_gpu_and_encoder(args.device, logger=logger)
 
@@ -672,10 +1010,10 @@ def main() -> None:
     imgsz_val = parse_imgsz_arg(args.imgsz, fallback=DEFAULT_IMGSZ)
 
     logger.info(
-        f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | formato='{fmt_slug}' | "
-        f"model='{chosen_model}' | device='{gpu_info['primary_device']}' | conf={args.conf} | "
-        f"alpha={args.alpha} | gap_frames={args.gap_frames} | imgsz={imgsz_val} | "
-        f"before={args.before} | after={args.after} | auto={args.auto}"
+        f"[{SCRIPT_NAME}] Avvio | log_file='{log_file}' | base_dir='{base_dir}' | tipo='{args.tipo}' | "
+        f"formato='{fmt_slug}' | model='{chosen_model}' | device='{gpu_info['primary_device']}' | "
+        f"conf={args.conf} | alpha={args.alpha} | gap_frames={args.gap_frames} | imgsz={imgsz_val} | "
+        f"before={args.before} | after={args.after} | verbose={args.verbose} | auto={args.auto}"
     )
 
     ffmpeg_ok, _ = check_ffmpeg_tools(require_ffprobe=True)
@@ -749,13 +1087,15 @@ def main() -> None:
     bar_lock = threading.Lock()
     total_active = len(active_clips)
     last_pct = -1
+    stats_lock = threading.Lock()
+    all_clip_stats: list[tuple[str, dict]] = []
 
     def _process_clip(item: tuple[Path, Path, Path]) -> tuple[str, str]:
         clip_p, out_p, tmp_p = item
         frames_cache: list = []
         try:
             meta = probe_video_streams(clip_p)
-            centers, frames_cache, det_w, det_h, _ = detect_centers_in_clip(
+            centers, frames_cache, det_w, det_h, clip_stats = detect_centers_in_clip(
                 clip_path=clip_p,
                 model=model,
                 device_str=gpu_info["primary_device"],
@@ -764,21 +1104,44 @@ def main() -> None:
                 gap_frames=int(args.gap_frames),
                 fallback_w=meta["width"],
                 logger=logger,
+                verbose=bool(args.verbose),
             )
             smoothed = smooth_centers(centers, float(args.alpha))
+            eff_w = det_w or meta["width"] or 1920
+            eff_h = det_h or meta["height"] or 1080
+
+            clip_stats["fps"] = meta["fps"]
+            clip_stats["max_raw_step_px"] = max(
+                (abs(centers[i] - centers[i - 1]) for i in range(1, len(centers))),
+                default=0.0,
+            )
+            clip_stats["max_smooth_step_px"] = max(
+                (abs(smoothed[i] - smoothed[i - 1]) for i in range(1, len(smoothed))),
+                default=0.0,
+            )
+            if args.verbose and "frame_trace" in clip_stats:
+                for idx_t, tr_row in enumerate(clip_stats["frame_trace"]):
+                    sm_val = smoothed[idx_t] if idx_t < len(smoothed) else tr_row["raw_cx"]
+                    tr_row["smoothed_cx"] = sm_val
+                    tr_row["crop_x1"] = compute_crop_box(sm_val, eff_w, eff_h)[0]
+
+            with stats_lock:
+                all_clip_stats.append((clip_p.name, clip_stats))
+
             ok_r, err_r = render_reel_clip(
                 clip_path=clip_p,
                 tmp_out_file=tmp_p,
                 frames_cache=frames_cache,
                 centers=smoothed,
-                frame_w=det_w or meta["width"] or 1920,
-                frame_h=det_h or meta["height"] or 1080,
+                frame_w=eff_w,
+                frame_h=eff_h,
                 fps=meta["fps"],
                 has_audio=meta["has_audio"],
                 encoder=gpu_info["ff_encoder"],
                 preset=res["preset"],
                 threads=res["threads_per_worker"],
                 logger=logger,
+                verbose=bool(args.verbose),
             )
             if not ok_r:
                 cleanup_temp_paths([tmp_p], logger)
@@ -817,13 +1180,58 @@ def main() -> None:
                         last_pct = pct
                         _emit_progress(pct)
 
+    tot_frames = sum(s.get("frames", 0) for _, s in all_clip_stats)
+    tot_ball = sum(s.get("ball_detections", 0) for _, s in all_clip_stats)
+    tot_interp = sum(s.get("interpolated_frames", 0) for _, s in all_clip_stats)
+    tot_person = sum(s.get("person_fallback_frames", 0) for _, s in all_clip_stats)
+    tot_hold = sum(s.get("hold_prev_frames", 0) for _, s in all_clip_stats)
+
+    logger.info(
+        f"[{SCRIPT_NAME}] Riepilogo batch in '{dirs['log']}': clip={len(all_clip_stats)}, "
+        f"frames={tot_frames}, ball_detections={tot_ball}, interpolated_frames={tot_interp}, "
+        f"person_fallback_frames={tot_person}, hold_prev_frames={tot_hold}."
+    )
+    logger.info(
+        f"[{SCRIPT_NAME}] Nota check tracking: se noti tremolii o scatti quando la palla viene persa "
+        f"per un attimo, scendi verso alpha=0.04-0.05 e controlla nel log i valori di "
+        f"ball_detections e person_fallback_frames per ogni clip."
+    )
+
+    if args.verbose:
+        all_clip_stats.sort(key=lambda pair: pair[0])
+        xlsx_report = export_verbose_troubleshoot_excel(
+            log_dir=dirs["log"],
+            all_clip_stats=all_clip_stats,
+            run_meta={
+                "Data/Ora": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "Base Dir": base_dir,
+                "Tipo": args.tipo,
+                "Formato": fmt_slug,
+                "Modello YOLO": chosen_model,
+                "Device": gpu_info["primary_device"],
+                "Encoder FFmpeg": gpu_info["ff_encoder"],
+                "Conf": args.conf,
+                "Alpha": args.alpha,
+                "Gap Frames": args.gap_frames,
+                "Imgsz": imgsz_val if imgsz_val is not None else "auto",
+                "Before (s)": args.before,
+                "After (s)": args.after,
+                "Clip Elaborate": len(all_clip_stats),
+                "File Log Testuale": log_file.name,
+            },
+            logger=logger,
+        )
+        if xlsx_report is not None:
+            logger.info(f"[{SCRIPT_NAME}] [VERBOSE] Report Excel troubleshoot salvato in '{xlsx_report}'.")
+            print(f"[{SCRIPT_NAME}] Report Excel troubleshoot salvato in: LOG/{xlsx_report.name}", flush=True)
+
     if errors:
         plain_err = f"[ERRORE] [{SCRIPT_NAME}] Errori su {len(errors)} clip (log: {log_file.name})."
         print(f"\n{plain_err}", file=sys.stderr)
         logger.error(plain_err)
         sys.exit(1)
 
-    logger.info(f"[{SCRIPT_NAME}] Completato con successo ({len(active_clips)} clip REEL convertite).")
+    logger.info(f"[{SCRIPT_NAME}] Completato con successo ({len(active_clips)} clip REEL convertite). Log salvato in '{log_file}'.")
 
 
 if __name__ == "__main__":

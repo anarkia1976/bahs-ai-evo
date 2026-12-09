@@ -528,6 +528,7 @@ class BahsGuiApp(BaseWindow):
         self.alpha_var = tk.StringVar(value="0.10")
         self.gap_var = tk.StringVar(value="60")
         self.imgsz_var = tk.StringVar(value="1280")
+        self.verbose_logs_var = tk.BooleanVar(value=False)
         self.transition_var = tk.StringVar(value="fade")
         self.flash_var = tk.BooleanVar(value=False)
         self.no_fade_var = tk.BooleanVar(value=False)
@@ -669,6 +670,7 @@ class BahsGuiApp(BaseWindow):
             "alpha": self.alpha_var.get(),
             "gap": self.gap_var.get(),
             "imgsz": self.imgsz_var.get(),
+            "verbose_logs": bool(self.verbose_logs_var.get()),
             "transition": self.transition_var.get(),
             "flash": bool(self.flash_var.get()),
             "no_fade": bool(self.no_fade_var.get()),
@@ -781,6 +783,8 @@ class BahsGuiApp(BaseWindow):
                 self.gap_var.set(str(data["gap"]))
             if "imgsz" in data:
                 self.imgsz_var.set(str(data["imgsz"]))
+            if "verbose_logs" in data:
+                self.verbose_logs_var.set(bool(data["verbose_logs"]))
             if "transition" in data and str(data["transition"]) in TRANSITION_CHOICES:
                 self.transition_var.set(str(data["transition"]))
             if "flash" in data:
@@ -2759,7 +2763,7 @@ class BahsGuiApp(BaseWindow):
             "05",
             "#a855f7",
             "Converti REEL (YOLO)",
-            "Modello obbligatorio da menu a tendina, dispositivo, soglie, risoluzione inferenza e smoothing per il crop dinamico 9:16",
+            "Modello obbligatorio da menu a tendina, dispositivo, soglie, risoluzione inferenza, smoothing e log verbose su Excel in LOG/",
         )
         yolo_ctrls = ttk.Frame(yolo_box)
         yolo_ctrls.pack(fill=X, padx=(38, 0))
@@ -2791,7 +2795,20 @@ class BahsGuiApp(BaseWindow):
             textvariable=self.imgsz_var,
             values=["1280", "960", "640", "auto"],
             width=7,
-        ).pack(side=LEFT, padx=(4, 0))
+        ).pack(side=LEFT, padx=(4, 12))
+        if HAS_TTKB:
+            ttk.Checkbutton(
+                yolo_ctrls,
+                text="Verbose logs (Excel in LOG/)",
+                variable=self.verbose_logs_var,
+                bootstyle="round-toggle",
+            ).pack(side=LEFT)
+        else:
+            ttk.Checkbutton(
+                yolo_ctrls,
+                text="Verbose logs (Excel in LOG/)",
+                variable=self.verbose_logs_var,
+            ).pack(side=LEFT)
         self._add_param_guide(yolo_box, [
             (
                 "Modello / Device",
@@ -2804,9 +2821,9 @@ class BahsGuiApp(BaseWindow):
                 "Conf 0.01-1.0 (0.40) | Alpha 0.05-1.0 (0.10) | Gap >=1 (60)",
             ),
             (
-                "Imgsz",
-                "Più alto: rileva meglio palloni lontani/piccoli, ma più lento e pesante; più basso: più veloce, meno preciso",
-                "320-1920 o auto (def. 1280)",
+                "Imgsz / Verbose logs",
+                "Imgsz più alto: rileva meglio palloni piccoli/lontani ma più lento; Verbose logs genera log dettagliato e report .xlsx in LOG/",
+                "320-1920 o auto (def. 1280) | Verbose logs ON/OFF",
             ),
         ])
 
@@ -3146,7 +3163,6 @@ class BahsGuiApp(BaseWindow):
         log_dir = root / "LOG"
         log_dir.mkdir(parents=True, exist_ok=True)
 
-        # Chiude eventuale handler di logging precedente prima di rimuovere i file
         for h in list(logging.getLogger("BAHS_GUI").handlers):
             try:
                 h.close()
@@ -3246,6 +3262,8 @@ class BahsGuiApp(BaseWindow):
             imgsz_val = self.imgsz_var.get().strip().lower()
             if imgsz_val and imgsz_val != "auto":
                 cmd.extend(["--imgsz", imgsz_val])
+            if self.verbose_logs_var.get():
+                cmd.append("--verbose")
         elif script_name == "06_BAHS_merge-clips-ALL.py":
             cmd.extend([
                 "--tipo", tipo_raw,

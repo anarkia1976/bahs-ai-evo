@@ -10,6 +10,7 @@ ttkbootstrap>=1.10.1
 tkinter-icons[material]>=0.1.0
 torch
 torchvision
+openpyxl
 
 # GPU NVIDIA su Windows (CUDA)
 # Da installare manualmente per bypass CPU
