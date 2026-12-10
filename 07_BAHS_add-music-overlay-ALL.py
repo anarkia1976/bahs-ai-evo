@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import logging
 import argparse
@@ -13,6 +14,7 @@ from bahs_core import (
     NO_MUSIC_TYPES,
     RED,
     RESET,
+    VIDEO_EXTS,
     YELLOW,
     build_stage_name,
     check_ffmpeg_tools,
@@ -119,7 +121,7 @@ def gestione_file_esistente(out_file: Path, auto: bool, logger: logging.Logger) 
     print("   2. Salta (mantieni file esistente)")
     print("   3. Interrompi script")
     while True:
-        sc = input("👉 Scelta [INVIO = 2 Salta]: ").strip()
+        sc = input("Scelta [INVIO = 2 Salta]: ").strip()
         if sc in ("", "2"):
             logger.info(f"[{SCRIPT_NAME}] Scelta utente: mantieni file esistente.")
             return "skip"
@@ -132,6 +134,35 @@ def gestione_file_esistente(out_file: Path, auto: bool, logger: logging.Logger) 
         print(f"{RED}[!] Scelta non valida.{RESET}")
 
 
+def _list_valid_videos(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        return []
+    return sorted(
+        [
+            p for p in folder.iterdir()
+            if p.is_file()
+            and p.suffix.lower() in VIDEO_EXTS
+            and ".part" not in p.name.lower()
+            and p.stat().st_size > 0
+        ],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+
+
+def _prompt_video_choice(candidates: list[Path], title: str) -> Path:
+    print(f"\n--- {title} ---")
+    for idx, p in enumerate(candidates, start=1):
+        print(f"  {idx}. {p.parent.name}/{p.name}")
+    while True:
+        sc = input(f"Scegli video (1-{len(candidates)}) [INVIO = 1]: ").strip()
+        if sc == "":
+            return candidates[0]
+        if sc.isdigit() and 1 <= int(sc) <= len(candidates):
+            return candidates[int(sc) - 1]
+        print(f"{RED}[!] Scelta non valida.{RESET}")
+
+
 def select_input_video(
     out_dir: Path,
     final_dir: Path,
@@ -140,41 +171,57 @@ def select_input_video(
     tipo_slug: str,
     fmt_slug: str,
     auto: bool,
+    explicit_input: str = "",
 ) -> Path | None:
+    if explicit_input.strip():
+        custom_path = Path(explicit_input.strip()).expanduser().resolve()
+        return custom_path if custom_path.is_file() and custom_path.stat().st_size > 0 else None
+
     if is_non_highlights_mode(tipo_raw):
         candidates_non_hl = [
             out_dir / f"{tipo_slug}_{fmt_slug}_merged_orig.mp4",
             out_dir / f"{tipo_slug}_1080P_merged_orig.mp4",
         ]
         for cand in candidates_non_hl:
-            if cand.is_file():
+            if cand.is_file() and cand.stat().st_size > 0:
                 return cand
-        return None
+    else:
+        existing = find_stage_candidates(
+            [tmp_dir, final_dir],
+            tipo_slug,
+            fmt_slug,
+            music=False,
+            text=False,
+            logo=False,
+        )
+        if existing:
+            if len(existing) == 1 or auto:
+                return existing[0]
+            return _prompt_video_choice(existing, "SELEZIONE VIDEO SORGENTE (STEP 06)")
 
-    existing = find_stage_candidates(
-        [tmp_dir, final_dir],
-        tipo_slug,
-        fmt_slug,
-        music=False,
-        text=False,
-        logo=False,
+    out_videos = _list_valid_videos(out_dir)
+    if not out_videos:
+        return None
+    if len(out_videos) == 1 or auto:
+        return out_videos[0]
+    return _prompt_video_choice(out_videos, "SELEZIONE VIDEO SORGENTE DA OUT/")
+
+
+def _build_output_stage_name(in_video: Path, tipo_slug: str, fmt_slug: str) -> tuple[str, bool, str]:
+    if re.search(r"_with_[a-z0-9_-]+$", in_video.stem, re.IGNORECASE):
+        fade_flag, effect_slug = extract_stage_effect(in_video, default_fade=True)
+        stage_name = build_stage_name(tipo_slug, fmt_slug, fade=fade_flag, music=True, effect_slug=effect_slug)
+        return stage_name, fade_flag, effect_slug
+
+    stem_clean = re.sub(
+        rf"^(?:{re.escape(tipo_slug)}_)?(?:1080P_|REEL_)?",
+        "",
+        in_video.stem,
+        flags=re.IGNORECASE,
     )
-
-    if not existing:
-        return None
-    if len(existing) == 1 or auto:
-        return existing[0]
-
-    print("\n--- SELEZIONE VIDEO SORGENTE ---")
-    for idx, p in enumerate(existing, start=1):
-        print(f"  {idx}. {p.parent.name}/{p.name}")
-    while True:
-        sc = input(f"👉 Scegli video (1-{len(existing)}) [INVIO = 1]: ").strip()
-        if sc == "":
-            return existing[0]
-        if sc.isdigit() and 1 <= int(sc) <= len(existing):
-            return existing[int(sc) - 1]
-        print(f"{RED}[!] Scelta non valida.{RESET}")
+    effect_slug = sanitize_slug(stem_clean, fallback="standalone").lower()
+    stage_name = build_stage_name(tipo_slug, fmt_slug, fade=True, music=True, effect_slug=effect_slug)
+    return stage_name, True, effect_slug
 
 
 def attendi_brani_in_cartella_music(music_dir: Path, logger: logging.Logger) -> list[Path]:
@@ -185,12 +232,12 @@ def attendi_brani_in_cartella_music(music_dir: Path, logger: logging.Logger) -> 
             return music_files
 
         if not avvisato_log:
-            logger.warning(f"[{SCRIPT_NAME}] Nessun file audio trovato in 'MUSIC/' ({ ', '.join(AUDIO_EXTS)}).")
+            logger.warning(f"[{SCRIPT_NAME}] Nessun file audio trovato in 'MUSIC/' ({', '.join(AUDIO_EXTS)}).")
             avvisato_log = True
 
-        print(f"\n{RED}{BOLD}[X] [{SCRIPT_NAME}] Nessun brano trovato nella cartella 'MUSIC/' ({ ', '.join(AUDIO_EXTS)}).{RESET}", file=sys.stderr)
+        print(f"\n{RED}{BOLD}[X] [{SCRIPT_NAME}] Nessun brano trovato nella cartella 'MUSIC/' ({', '.join(AUDIO_EXTS)}).{RESET}", file=sys.stderr)
         print(f"{YELLOW}[!] Inserisci almeno un file audio nella cartella 'MUSIC/' prima di proseguire.{RESET}")
-        sc = input("\n👉 Premi [INVIO] per ricontrollare 'MUSIC/' (oppure '0' per uscire): ").strip().lower()
+        sc = input("\nPremi [INVIO] per ricontrollare 'MUSIC/' (oppure '0' per uscire): ").strip().lower()
         if sc in ("0", "q", "quit", "exit"):
             print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
             logger.info(f"[{SCRIPT_NAME}] Uscita richiesta dall'utente per mancanza brani in MUSIC/.")
@@ -200,11 +247,12 @@ def attendi_brani_in_cartella_music(music_dir: Path, logger: logging.Logger) -> 
 def main() -> None:
     enable_ansi_console()
 
-    parser = argparse.ArgumentParser(description=f"{SCRIPT_NAME} - Mix musica di sottofondo sul video unito")
+    parser = argparse.ArgumentParser(description=f"{SCRIPT_NAME} - Mix musica di sottofondo sul video")
     parser.add_argument("--base-dir", default=".")
     parser.add_argument("--tipo", default="HIGHLIGHTS")
     parser.add_argument("--sottotitolo", default="CAMPIONATO - TEAM vs TEAM")
     parser.add_argument("--formato", default="1080P")
+    parser.add_argument("--input", default="", help="Percorso opzionale a un file video sorgente specifico")
     parser.add_argument("--auto", action="store_true")
     args = parser.parse_args()
 
@@ -218,10 +266,10 @@ def main() -> None:
 
     logger.info(
         f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | formato='{fmt_slug}' | "
-        f"auto={args.auto} | vol_music={MUSIC_VOLUME} | vol_orig={ORIGINAL_AUDIO_VOLUME} | risorse={res}"
+        f"input='{args.input}' | auto={args.auto} | vol_music={MUSIC_VOLUME} | vol_orig={ORIGINAL_AUDIO_VOLUME} | risorse={res}"
     )
 
-    if args.tipo.strip().upper() in NO_MUSIC_TYPES:
+    if not args.input.strip() and args.tipo.strip().upper() in NO_MUSIC_TYPES:
         _emit_progress(100)
         logger.info(f"[{SCRIPT_NAME}] Tipo '{args.tipo}' in NO_MUSIC_TYPES: step musica saltato.")
         return
@@ -232,18 +280,26 @@ def main() -> None:
         logger.error(f"[{SCRIPT_NAME}] FFmpeg o FFprobe non trovati nel PATH.")
         sys.exit(1)
 
-    in_video = select_input_video(dirs["out"], dirs["final"], dirs["tmp"], args.tipo, tipo_slug, fmt_slug, args.auto)
+    in_video = select_input_video(
+        dirs["out"],
+        dirs["final"],
+        dirs["tmp"],
+        args.tipo,
+        tipo_slug,
+        fmt_slug,
+        args.auto,
+        explicit_input=args.input,
+    )
     if not in_video or not in_video.is_file():
-        if is_non_highlights_mode(args.tipo):
-            msg = f"Video sorgente per '{tipo_slug}' ({fmt_slug}) non trovato in 'OUT/'."
+        if args.input.strip():
+            msg = f"File video specificato in --input non trovato o vuoto: '{args.input}'."
         else:
-            msg = "Nessun video unito trovato in 'FINAL/' o 'TMP/'."
+            msg = "Nessun video sorgente trovato in 'TMP/', 'FINAL/' o 'OUT/'."
         print(f"{RED}[X] [{SCRIPT_NAME}] {msg}{RESET}", file=sys.stderr)
         logger.error(f"[{SCRIPT_NAME}] {msg}")
         sys.exit(1)
 
-    fade_flag, effect_slug = extract_stage_effect(in_video, default_fade=True)
-    stage_name = build_stage_name(tipo_slug, fmt_slug, fade=fade_flag, music=True, effect_slug=effect_slug)
+    stage_name, fade_flag, effect_slug = _build_output_stage_name(in_video, tipo_slug, fmt_slug)
     out_file = dirs["final"] / stage_name
     tmp_out_file = dirs["tmp"] / f"{Path(stage_name).stem}_{os.getpid()}.part.mp4"
 
