@@ -12,6 +12,7 @@ from bahs_core import (
     RED,
     YELLOW,
     RESET,
+    cleanup_temp_paths,
     compute_system_resources,
     enable_ansi_console,
     ensure_project_dirs,
@@ -62,6 +63,7 @@ def draw_overlay(
     frame,
     current_sec: float,
     total_sec: float,
+    total_str: str,
     speed: float,
     paused: bool,
     recorded_times: list[str],
@@ -88,7 +90,7 @@ def draw_overlay(
     if flash_active:
         put_contrasted_text(frame, "CANESTRO REGISTRATO!", (w // 2 - 320, h // 2), 1.4, (0, 255, 0), 3)
 
-    bar_x, bar_y, bar_w, bar_h = 30, h - 85, w - 60, 16
+    bar_x, bar_y, bar_w, bar_h = 30, h - 85, max(1, w - 60), 16
     progress = min(1.0, max(0.0, current_sec / total_sec)) if total_sec > 0 else 0.0
     filled_w = int(bar_w * progress)
 
@@ -96,7 +98,6 @@ def draw_overlay(
     cv2.rectangle(frame, (bar_x, bar_y), (bar_x + filled_w, bar_y + bar_h), (0, 200, 0), -1)
     cv2.rectangle(frame, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (255, 255, 255), 1)
 
-    total_str = seconds_to_time_str(total_sec)
     progress_text = f"Progresso Elaborazione: {time_str} / {total_str} ({int(progress * 100)}%)"
     put_contrasted_text(frame, progress_text, (bar_x, bar_y - 12), 0.6, (255, 255, 255), 2)
     put_contrasted_text(
@@ -110,19 +111,25 @@ def draw_overlay(
     return frame
 
 
-def seek_to_seconds(cap, target_sec: float, fps: float, total_frames: int) -> tuple[bool, object, int, float]:
+def seek_to_seconds(
+    cap,
+    target_sec: float,
+    fps: float,
+    inv_fps: float,
+    total_frames: int,
+) -> tuple[bool, object, int, float]:
     clamped_sec = max(0.0, target_sec)
+    raw_frame = int(round(clamped_sec * fps))
     if total_frames > 0:
-        max_frame = max(0, total_frames - 1)
-        target_frame = min(max_frame, int(round(clamped_sec * fps)))
+        target_frame = min(max(0, total_frames - 1), raw_frame)
     else:
-        target_frame = int(round(clamped_sec * fps))
+        target_frame = raw_frame
 
     cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
     ret, frame = cap.read()
     if not ret or frame is None:
         return False, None, target_frame, clamped_sec
-    return True, frame, target_frame, target_frame / fps
+    return True, frame, target_frame, target_frame * inv_fps
 
 
 def porta_in_primo_piano(window_title: str) -> None:
@@ -136,6 +143,20 @@ def porta_in_primo_piano(window_title: str) -> None:
                 user32.SetFocus(hwnd)
         except Exception:
             pass
+
+
+def _save_timestamps_atomic(
+    txt_path: Path,
+    tmp_dir: Path,
+    content: str,
+    logger: logging.Logger,
+) -> None:
+    tmp_file = tmp_dir / f"{txt_path.stem}_{os.getpid()}.part.txt"
+    try:
+        tmp_file.write_text(content, encoding="utf-8")
+        os.replace(tmp_file, txt_path)
+    finally:
+        cleanup_temp_paths([tmp_file], logger)
 
 
 def main() -> None:
@@ -222,8 +243,10 @@ def main() -> None:
     fps = cap.get(cv2.CAP_PROP_FPS)
     if fps <= 0:
         fps = 25.0
+    inv_fps = 1.0 / fps
     total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
-    total_sec = (total_frames / fps) if (fps > 0 and total_frames > 0) else 0.0
+    total_sec = (total_frames * inv_fps) if total_frames > 0 else 0.0
+    total_str = seconds_to_time_str(total_sec)
     logger.info(f"[{SCRIPT_NAME}] Metadati video: fps={fps:.2f} | frames={total_frames} | durata={total_sec:.2f}s")
 
     ret, current_frame = cap.read()
@@ -235,14 +258,26 @@ def main() -> None:
         sys.exit(1)
 
     recorded_times: list[str] = []
+    recorded_set: set[str] = set()
     paused = False
-    flash_timer = 0.0
+    flash_until_mono = 0.0
     window_title = f"Player Analisi [{SCRIPT_NAME}] - {session_label} ({speed:g}x)"
 
     cv2.namedWindow(window_title, cv2.WINDOW_NORMAL)
-    display_frame = draw_overlay(current_frame.copy(), 0.0, total_sec, speed, paused, recorded_times, False, session_label)
+    display_frame = draw_overlay(
+        current_frame.copy(),
+        0.0,
+        total_sec,
+        total_str,
+        speed,
+        paused,
+        recorded_times,
+        False,
+        session_label,
+    )
     rendered_frame: object | None = display_frame
     needs_redraw = True
+    prev_flash_active = False
 
     cv2.imshow(window_title, display_frame)
     cv2.setWindowProperty(window_title, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
@@ -253,16 +288,20 @@ def main() -> None:
     current_sec = 0.0
     anchor_wall = time.perf_counter()
     anchor_vid = 0.0
-    frame_interval_sec = 1.0 / fps
+    inv_speed = 1.0 / speed
 
     with tqdm(total=max(1, total_frames), desc="03 | Analisi Video", unit="frame", colour="blue", ncols=78) as pbar:
         try:
             while cap.isOpened():
-                flash_active = time.time() < flash_timer
+                now_perf = time.perf_counter()
+                now_mono = time.monotonic()
+                flash_active = now_mono < flash_until_mono
+                if flash_active != prev_flash_active:
+                    needs_redraw = True
+                    prev_flash_active = flash_active
 
                 if not paused:
-                    now = time.perf_counter()
-                    expected_sec = anchor_vid + (now - anchor_wall) * speed
+                    expected_sec = anchor_vid + (now_perf - anchor_wall) * speed
                     target_idx = int(expected_sec * fps)
 
                     if total_frames > 0 and target_idx >= total_frames:
@@ -272,7 +311,7 @@ def main() -> None:
                         frames_to_advance = target_idx - current_frame_idx
                         if frames_to_advance >= LARGE_SKIP_FRAMES_THRESHOLD:
                             ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
-                                cap, expected_sec, fps, total_frames
+                                cap, expected_sec, fps, inv_fps, total_frames
                             )
                             if not ok_seek or frame is None:
                                 break
@@ -293,8 +332,8 @@ def main() -> None:
                             if not ret or frame is None:
                                 break
                             current_frame = frame
-                            current_frame_idx = current_frame_idx + frames_to_advance
-                            current_sec = current_frame_idx / fps
+                            current_frame_idx += frames_to_advance
+                            current_sec = current_frame_idx * inv_fps
                         needs_redraw = True
 
                 if total_frames > 0:
@@ -302,11 +341,12 @@ def main() -> None:
                     if target_pbar > pbar.n and (target_pbar - pbar.n >= 15 or target_pbar >= total_frames):
                         pbar.update(target_pbar - pbar.n)
 
-                if needs_redraw or flash_active or rendered_frame is None:
+                if needs_redraw or rendered_frame is None:
                     rendered_frame = draw_overlay(
                         current_frame.copy(),
                         current_sec,
                         total_sec,
+                        total_str,
                         speed,
                         paused,
                         recorded_times,
@@ -320,8 +360,8 @@ def main() -> None:
                 if paused:
                     wait_ms = 25
                 else:
-                    next_sec = (current_frame_idx + 1) * frame_interval_sec
-                    time_until_next = (next_sec - anchor_vid) / speed - (time.perf_counter() - anchor_wall)
+                    next_sec = (current_frame_idx + 1) * inv_fps
+                    time_until_next = (next_sec - anchor_vid) * inv_speed - (time.perf_counter() - anchor_wall)
                     wait_ms = 1 if time_until_next <= 0.002 else max(1, min(10, int(time_until_next * 1000)))
 
                 key = cv2.waitKey(wait_ms) & 0xFF
@@ -337,7 +377,7 @@ def main() -> None:
                         porta_in_primo_piano(window_title)
                 elif key in (ord("f"), ord("F")):
                     ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
-                        cap, current_sec + 5.0, fps, total_frames
+                        cap, current_sec + 5.0, fps, inv_fps, total_frames
                     )
                     if not ok_seek or frame is None:
                         break
@@ -349,7 +389,7 @@ def main() -> None:
                     needs_redraw = True
                 elif key in (ord("r"), ord("R")):
                     ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
-                        cap, current_sec - 5.0, fps, total_frames
+                        cap, current_sec - 5.0, fps, inv_fps, total_frames
                     )
                     if not ok_seek or frame is None:
                         break
@@ -361,7 +401,7 @@ def main() -> None:
                     needs_redraw = True
                 elif key in (ord("g"), ord("G")):
                     ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
-                        cap, current_sec + JUMP_5MIN_SEC, fps, total_frames
+                        cap, current_sec + JUMP_5MIN_SEC, fps, inv_fps, total_frames
                     )
                     if not ok_seek or frame is None:
                         break
@@ -376,7 +416,7 @@ def main() -> None:
                     )
                 elif key in (ord("t"), ord("T")):
                     ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
-                        cap, current_sec - JUMP_5MIN_SEC, fps, total_frames
+                        cap, current_sec - JUMP_5MIN_SEC, fps, inv_fps, total_frames
                     )
                     if not ok_seek or frame is None:
                         break
@@ -391,9 +431,10 @@ def main() -> None:
                     )
                 elif key == 32:
                     t_str = seconds_to_time_str(current_sec)
-                    if t_str not in recorded_times:
+                    if t_str not in recorded_set:
+                        recorded_set.add(t_str)
                         recorded_times.append(t_str)
-                        flash_timer = time.time() + 0.6
+                        flash_until_mono = time.monotonic() + 0.6
                         needs_redraw = True
                         pbar.set_postfix({"canestri": len(recorded_times)})
                         logger.info(f"[{SCRIPT_NAME}] Registrato timestamp: {t_str} (frame={current_frame_idx})")
@@ -403,7 +444,7 @@ def main() -> None:
 
     if recorded_times:
         content = f"# Sessione: {session_label} | Script: {SCRIPT_NAME}\n" + "\n".join(recorded_times) + "\n"
-        txt_path.write_text(content, encoding="utf-8")
+        _save_timestamps_atomic(txt_path, dirs["tmp"], content, logger)
         logger.info(f"[{SCRIPT_NAME}] Salvati {len(recorded_times)} timestamp in '{txt_path}': {recorded_times}")
         sync_generic_timestamps(txt_path, dirs["out"], logger, overwrite_generic=overwrite_mode)
     else:
