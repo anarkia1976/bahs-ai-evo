@@ -46,12 +46,18 @@ def is_non_highlights_mode(tipo_raw: str) -> bool:
 
 def probe_media_info(video_path: Path) -> tuple[int, bool]:
     cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration:stream=codec_type",
-        "-of", "default=noprint_wrappers=1",
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type",
+        "-of",
+        "default=noprint_wrappers=1",
         str(video_path),
     ]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        return 0, False
     duration_ms = 0
     has_audio = False
     for line in res.stdout.splitlines():
@@ -74,11 +80,13 @@ def parse_progress_ms(line: str) -> int | None:
     elif line.startswith("out_time="):
         val = line.split("=", 1)[1].strip()
         if val and val != "N/A":
-            try:
-                h, m, s = val.split(":")
-                return int(round((float(h) * 3600.0 + float(m) * 60.0 + float(s)) * 1000.0))
-            except ValueError:
-                return None
+            parts = val.split(":")
+            if len(parts) == 3:
+                try:
+                    h, m, s = parts
+                    return int(round((float(h) * 3600.0 + float(m) * 60.0 + float(s)) * 1000.0))
+                except ValueError:
+                    return None
     return None
 
 
@@ -137,17 +145,18 @@ def gestione_file_esistente(out_file: Path, auto: bool, logger: logging.Logger) 
 def _list_valid_videos(folder: Path) -> list[Path]:
     if not folder.is_dir():
         return []
-    return sorted(
-        [
-            p for p in folder.iterdir()
-            if p.is_file()
-            and p.suffix.lower() in VIDEO_EXTS
-            and ".part" not in p.name.lower()
-            and p.stat().st_size > 0
-        ],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
+    items: list[tuple[float, Path]] = []
+    for p in folder.iterdir():
+        if ".part" in p.name.lower() or p.suffix.lower() not in VIDEO_EXTS:
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if p.is_file() and st.st_size > 0:
+            items.append((st.st_mtime, p))
+    items.sort(key=lambda pair: pair[0], reverse=True)
+    return [pair[1] for pair in items]
 
 
 def _prompt_video_choice(candidates: list[Path], title: str) -> Path:
@@ -175,7 +184,12 @@ def select_input_video(
 ) -> Path | None:
     if explicit_input.strip():
         custom_path = Path(explicit_input.strip()).expanduser().resolve()
-        return custom_path if custom_path.is_file() and custom_path.stat().st_size > 0 else None
+        try:
+            if custom_path.is_file() and custom_path.stat().st_size > 0:
+                return custom_path
+        except OSError:
+            return None
+        return None
 
     if is_non_highlights_mode(tipo_raw):
         candidates_non_hl = [
@@ -183,8 +197,11 @@ def select_input_video(
             out_dir / f"{tipo_slug}_1080P_merged_orig.mp4",
         ]
         for cand in candidates_non_hl:
-            if cand.is_file() and cand.stat().st_size > 0:
-                return cand
+            try:
+                if cand.is_file() and cand.stat().st_size > 0:
+                    return cand
+            except OSError:
+                continue
     else:
         existing = find_stage_candidates(
             [tmp_dir, final_dir],
@@ -227,12 +244,21 @@ def _build_output_stage_name(in_video: Path, tipo_slug: str, fmt_slug: str) -> t
 def attendi_brani_in_cartella_music(music_dir: Path, logger: logging.Logger) -> list[Path]:
     avvisato_log = False
     while True:
-        music_files = sorted([f for f in music_dir.iterdir() if f.is_file() and f.suffix.lower() in AUDIO_EXTS])
+        music_files: list[Path] = []
+        for f in music_dir.iterdir():
+            if f.suffix.lower() not in AUDIO_EXTS:
+                continue
+            try:
+                if f.is_file() and f.stat().st_size > 0:
+                    music_files.append(f)
+            except OSError:
+                continue
+        music_files.sort()
         if music_files:
             return music_files
 
         if not avvisato_log:
-            logger.warning(f"[{SCRIPT_NAME}] Nessun file audio trovato in 'MUSIC/' ({', '.join(AUDIO_EXTS)}).")
+            logger.warning(f"[{SCRIPT_NAME}] Nessun file audio valido trovato in 'MUSIC/' ({', '.join(AUDIO_EXTS)}).")
             avvisato_log = True
 
         print(f"\n{RED}{BOLD}[X] [{SCRIPT_NAME}] Nessun brano trovato nella cartella 'MUSIC/' ({', '.join(AUDIO_EXTS)}).{RESET}", file=sys.stderr)
@@ -326,20 +352,33 @@ def main() -> None:
     cmd = [
         "ffmpeg",
         "-nostdin",
-        "-loglevel", "error",
-        "-i", str(in_video),
-        "-stream_loop", "-1",
-        "-i", str(selected_music),
-        "-filter_complex", filter_complex,
-        "-map", "0:v:0",
-        "-map", "[aout]",
-        "-c:v", "copy",
-        "-threads", str(res["threads"]),
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-movflags", "+faststart",
+        "-loglevel",
+        "error",
+        "-i",
+        str(in_video),
+        "-stream_loop",
+        "-1",
+        "-i",
+        str(selected_music),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "0:v:0",
+        "-map",
+        "[aout]",
+        "-c:v",
+        "copy",
+        "-threads",
+        str(res["threads"]),
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
         "-shortest",
-        "-progress", "pipe:1",
+        "-progress",
+        "pipe:1",
         "-nostats",
         "-y",
         str(tmp_out_file),
@@ -359,14 +398,24 @@ def main() -> None:
             except Exception:
                 pass
 
+    proc = None
+    t_err = None
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
         if proc.stderr:
             t_err.start()
 
         last_ms = 0
         last_pct = -1
+        inv_total_ms = (100.0 / total_ms) if total_ms > 0 else 0.0
         _emit_progress(0)
         with tqdm(total=max(1, total_ms), desc="07 | Mix Musica", unit="ms", unit_scale=True, colour="green", ncols=78) as bar:
             if proc.stdout:
@@ -378,7 +427,7 @@ def main() -> None:
                         if clamped > last_ms:
                             bar.update(clamped - last_ms)
                             last_ms = clamped
-                            pct = int(round((last_ms / total_ms) * 100.0))
+                            pct = int(round(last_ms * inv_total_ms))
                             if pct != last_pct:
                                 last_pct = pct
                                 _emit_progress(pct)
@@ -390,7 +439,8 @@ def main() -> None:
                             _emit_progress(100)
 
         rc = proc.wait()
-        t_err.join(timeout=5.0)
+        if t_err is not None:
+            t_err.join(timeout=5.0)
 
         if rc != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
             err_msg = " ".join(stderr_lines[-8:]) or f"returncode={rc}"
@@ -405,6 +455,19 @@ def main() -> None:
         size_mb = out_file.stat().st_size / (1024 * 1024)
         logger.info(f"[{SCRIPT_NAME}] Completato con successo: '{out_file}' ({size_mb:.2f} MB, musica='{selected_music.name}')")
     finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        if t_err is not None and t_err.is_alive():
+            t_err.join(timeout=2.0)
         cleanup_temp_paths([tmp_out_file], logger)
 
 
