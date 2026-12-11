@@ -1,7 +1,6 @@
 import os
 import re
 import sys
-import shutil
 import logging
 import argparse
 import threading
@@ -19,6 +18,7 @@ from bahs_core import (
     check_ffmpeg_tools,
     cleanup_temp_paths,
     compute_system_resources,
+    copy_file_buffered,
     enable_ansi_console,
     ensure_project_dirs,
     normalize_format,
@@ -101,9 +101,15 @@ CYCLE_MIX_LIST: tuple[str, ...] = (
     "dissolve",
 )
 
+_XFADE_AVAILABLE_CACHE: set[str] | None = None
+_XFADE_RESOLVED_CACHE: dict[str, str] = {}
 
-def query_available_xfade_transitions() -> set[str]:
+
+def query_available_xfade_transitions(use_cache: bool = True) -> set[str]:
     """Interroga `ffmpeg -h filter=xfade` per restituire i nomi transizione supportati."""
+    global _XFADE_AVAILABLE_CACHE
+    if use_cache and _XFADE_AVAILABLE_CACHE is not None:
+        return set(_XFADE_AVAILABLE_CACHE)
     try:
         proc = subprocess.run(
             ["ffmpeg", "-hide_banner", "-h", "filter=xfade"],
@@ -120,24 +126,37 @@ def query_available_xfade_transitions() -> set[str]:
             if m:
                 found.add(m.group(1).strip().lower())
         if found:
+            if use_cache:
+                _XFADE_AVAILABLE_CACHE = set(found)
             return found
     except Exception:
         pass
-    return set(WIKI_XFADE_TRANSITIONS)
+    fallback_set = set(WIKI_XFADE_TRANSITIONS)
+    if use_cache:
+        _XFADE_AVAILABLE_CACHE = set(fallback_set)
+    return fallback_set
 
 
 def resolve_xfade_transition_name(requested: str, available: set[str], logger: logging.Logger | None = None) -> str:
     tr = (requested or "fade").strip().lower()
+    cache_key = f"{tr}|{','.join(sorted(available))}"
+    if cache_key in _XFADE_RESOLVED_CACHE:
+        return _XFADE_RESOLVED_CACHE[cache_key]
+
     if tr == "zoomin" and "zoomin" not in available:
         fallback = "circleopen" if "circleopen" in available else "fade"
         if logger:
             logger.warning(f"[{SCRIPT_NAME}] Transizione '{tr}' non presente in questa build FFmpeg; uso '{fallback}'.")
+        _XFADE_RESOLVED_CACHE[cache_key] = fallback
         return fallback
     if tr in available:
+        _XFADE_RESOLVED_CACHE[cache_key] = tr
         return tr
     if logger:
         logger.warning(f"[{SCRIPT_NAME}] Transizione '{tr}' non supportata dalla build FFmpeg; uso 'fade'.")
-    return "fade" if "fade" in available else next(iter(available), "fade")
+    resolved = "fade" if "fade" in available else next(iter(available), "fade")
+    _XFADE_RESOLVED_CACHE[cache_key] = resolved
+    return resolved
 
 
 def _emit_progress(pct: int) -> None:
@@ -155,12 +174,18 @@ def format_clip_label(clip_path: Path) -> str:
 
 def probe_media_info(path: Path) -> tuple[float, bool]:
     cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration:stream=codec_type",
-        "-of", "default=noprint_wrappers=1",
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type",
+        "-of",
+        "default=noprint_wrappers=1",
         str(path),
     ]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        return 0.0, False
     duration = 0.0
     has_audio = False
     for line in res.stdout.splitlines():
@@ -176,32 +201,51 @@ def probe_media_info(path: Path) -> tuple[float, bool]:
 
 
 def trova_clip_formato(out_dir: Path, tipo_slug: str, fmt_slug: str) -> list[Path]:
+    if not out_dir.is_dir():
+        return []
     uniform_prefix = f"{tipo_slug}_{fmt_slug}_clip_"
-    uniform_clips = sorted([
-        p for p in out_dir.iterdir()
-        if p.is_file() and p.suffix.lower() == ".mp4" and p.name.startswith(uniform_prefix)
-    ])
-    if uniform_clips:
-        return uniform_clips
+    uniform_clips: list[tuple[str, Path]] = []
+    legacy_clips: list[tuple[str, Path]] = []
 
-    all_legacy = sorted([
-        p for p in out_dir.iterdir()
-        if p.is_file() and p.suffix.lower() == ".mp4" and p.stem.lower().startswith("canestro_")
-    ])
-    if fmt_slug == "REEL":
-        return [p for p in all_legacy if p.stem.lower().endswith("_reel")]
-    return [p for p in all_legacy if not p.stem.lower().endswith("_reel")]
+    for p in out_dir.iterdir():
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if not p.is_file() or p.suffix.lower() != ".mp4" or st.st_size <= 0:
+            continue
+        if p.name.startswith(uniform_prefix):
+            uniform_clips.append((p.name, p))
+        else:
+            stem_low = p.stem.lower()
+            if stem_low.startswith("canestro_"):
+                if fmt_slug == "REEL":
+                    if stem_low.endswith("_reel"):
+                        legacy_clips.append((p.name, p))
+                elif not stem_low.endswith("_reel"):
+                    legacy_clips.append((p.name, p))
+
+    target_list = uniform_clips if uniform_clips else legacy_clips
+    target_list.sort(key=lambda item: item[0])
+    return [item[1] for item in target_list]
 
 
 def build_encode_args(preset: str, threads: int, faststart: bool = False) -> list[str]:
     args = [
-        "-c:v", "libx264",
-        "-crf", "18",
-        "-preset", preset,
-        "-pix_fmt", "yuv420p",
-        "-threads", str(max(1, threads)),
-        "-c:a", "aac",
-        "-b:a", "192k",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "18",
+        "-preset",
+        preset,
+        "-pix_fmt",
+        "yuv420p",
+        "-threads",
+        str(max(1, threads)),
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
     ]
     if faststart:
         args.extend(["-movflags", "+faststart"])
@@ -240,8 +284,10 @@ def normalize_clip(
         cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
 
     cmd.extend([
-        "-vf", vf,
-        "-af", af,
+        "-vf",
+        vf,
+        "-af",
+        af,
         *build_encode_args(res["preset"], res["threads_per_worker"], faststart=False),
         str(dst),
     ])
@@ -283,6 +329,13 @@ def gestione_file_esistente(out_file: Path, auto: bool, logger: logging.Logger) 
             logger.info(f"[{SCRIPT_NAME}] Scelta utente: interrompi script.")
             return "abort"
         print(f"{RED}[!] Scelta non valida.{RESET}")
+
+
+def _same_filesystem(p1: Path, p2: Path) -> bool:
+    try:
+        return p1.resolve().stat().st_dev == p2.resolve().stat().st_dev
+    except OSError:
+        return False
 
 
 def main() -> None:
@@ -365,6 +418,7 @@ def main() -> None:
     try:
         total_n = len(selected_clips)
         total_steps = total_n + 1
+        inv_steps = 1.0 / max(1, total_steps)
         norm_results: list[dict | None] = [None] * total_n
         workers = min(total_n, res["norm_workers"])
         bar_lock = threading.Lock()
@@ -410,7 +464,7 @@ def main() -> None:
                         with bar_lock:
                             bar.set_postfix_str(format_clip_label(clip_p))
                             bar.update(1)
-                            pct = int(round((bar.n / max(1, total_steps)) * 100.0))
+                            pct = int(round(bar.n * inv_steps * 100.0))
                             if pct != last_pct:
                                 last_pct = pct
                                 _emit_progress(pct)
@@ -422,8 +476,11 @@ def main() -> None:
             bar.set_postfix_str(stage_name)
 
             if len(norm_items) == 1:
-                shutil.copy2(norm_items[0]["path"], tmp_out_file)
-                logger.info(f"[{SCRIPT_NAME}] Singola clip copiata direttamente in '{tmp_out_file}'.")
+                if _same_filesystem(norm_items[0]["path"], tmp_out_file):
+                    os.replace(norm_items[0]["path"], tmp_out_file)
+                else:
+                    copy_file_buffered(norm_items[0]["path"], tmp_out_file)
+                logger.info(f"[{SCRIPT_NAME}] Singola clip trasferita in '{tmp_out_file}'.")
             elif not use_fade:
                 concat_txt = step_tmp_dir / "concat_nofade.txt"
                 with open(concat_txt, "w", encoding="utf-8") as f:
@@ -433,13 +490,19 @@ def main() -> None:
                 cmd = [
                     "ffmpeg",
                     "-nostdin",
-                    "-loglevel", "error",
+                    "-loglevel",
+                    "error",
                     "-y",
-                    "-f", "concat",
-                    "-safe", "0",
-                    "-i", str(concat_txt),
-                    "-c", "copy",
-                    "-movflags", "+faststart",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_txt),
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
                     str(tmp_out_file),
                 ]
                 logger.info(f"[{SCRIPT_NAME}] Esecuzione FFmpeg nofade (stream copy): {cmd}")
@@ -458,10 +521,11 @@ def main() -> None:
                     fc_parts.append(f"[{idx}:v]settb=AVTB[vt{idx}]")
 
                 cur_dur = norm_items[0]["duration"]
+                cycle_len = len(CYCLE_MIX_LIST)
                 for i in range(len(norm_items) - 1):
                     nxt_dur = norm_items[i + 1]["duration"]
                     if transition_name == "cycle_mix":
-                        raw_tr = CYCLE_MIX_LIST[i % len(CYCLE_MIX_LIST)]
+                        raw_tr = CYCLE_MIX_LIST[i % cycle_len]
                         tr_step = resolve_xfade_transition_name(raw_tr, available_xfade, logger)
                         base_d = FADE_DURATION
                     elif transition_name == "basket_flash":
@@ -484,7 +548,6 @@ def main() -> None:
 
                     fc_parts.append(f"{v1}{v2}xfade=transition={tr_step}:duration={fade_d:.3f}:offset={offset:.3f}{vo_raw}")
                     if use_flash and fade_d > 0.04:
-                        # Impulso luminoso breve centrato nel punto di stacco della transizione
                         pulse_dur = min(FLASH_DURATION, fade_d * 0.45)
                         flash_start = offset + (fade_d - pulse_dur) * 0.50
                         flash_end = flash_start + pulse_dur
@@ -503,9 +566,12 @@ def main() -> None:
                     cur_dur = offset + nxt_dur
 
                 cmd.extend([
-                    "-filter_complex", ";".join(fc_parts),
-                    "-map", "[vout]",
-                    "-map", "[aout]",
+                    "-filter_complex",
+                    ";".join(fc_parts),
+                    "-map",
+                    "[vout]",
+                    "-map",
+                    "[aout]",
                     *build_encode_args(res["preset"], res["threads"], faststart=True),
                     str(tmp_out_file),
                 ])
