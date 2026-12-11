@@ -2,7 +2,6 @@ import os
 import re
 import sys
 import json
-import shutil
 import logging
 import argparse
 import threading
@@ -34,6 +33,7 @@ from bahs_core import (
     check_ffmpeg_tools,
     cleanup_temp_paths,
     compute_system_resources,
+    copy_file_buffered,
     enable_ansi_console,
     ensure_project_dirs,
     extract_stage_effect,
@@ -142,7 +142,7 @@ def compute_overlay_vertical_layout(
     has_summary: bool,
 ) -> dict[str, int]:
     """
-    Calcola la posizione verticale adattiva delle 3 righe (Titolo, Linea, Sottotitolo, Sommario)
+    Calcola la posizione verticale adattiva delle righe (Titolo, Linea, Sottotitolo, Sommario)
     nello scenario 1080P oppure REEL.
     """
     sum_gap = 10 if fmt_slug == "REEL" else 8
@@ -236,12 +236,13 @@ def build_motion_expressions(
 
 def _ease_out_cubic(u: float) -> float:
     x = max(0.0, min(1.0, u))
-    return 1.0 - ((1.0 - x) ** 3)
+    inv = 1.0 - x
+    return 1.0 - (inv * inv * inv)
 
 
 def _ease_in_cubic(u: float) -> float:
     x = max(0.0, min(1.0, u))
-    return x ** 3
+    return x * x * x
 
 
 def _load_pil_font(font_path: Path | None, size: int):
@@ -288,6 +289,9 @@ def _render_blocks_reveal_band(
     t_out_mid: float,
     t_out_end: float,
     fps: int,
+    empty_rgba,
+    full_mask_l,
+    zero_mask_l,
 ):
     """
     Genera un singolo frame RGBA trasparente per una fascia (titolo, sottotitolo o sommario)
@@ -342,7 +346,7 @@ def _render_blocks_reveal_band(
             mask_draw.rectangle([0, 0, clip_x, height], fill=255)
             img = Image.alpha_composite(
                 img,
-                Image.composite(txt_layer, Image.new("RGBA", (width, height), (0, 0, 0, 0)), mask),
+                Image.composite(txt_layer, empty_rgba, mask),
             )
             draw = ImageDraw.Draw(img, "RGBA")
         elif t < t_out_mid:
@@ -363,7 +367,7 @@ def _render_blocks_reveal_band(
             hide_draw = ImageDraw.Draw(hide_mask)
             hide_draw.rectangle([text_x, block_y, cover_right, block_y + block_h], fill=255)
             cur_a = img.split()[3]
-            new_a = Image.composite(Image.new("L", (width, height), 0), cur_a, hide_mask)
+            new_a = Image.composite(zero_mask_l, cur_a, hide_mask)
             img.putalpha(new_a)
             draw = ImageDraw.Draw(img, "RGBA")
 
@@ -423,6 +427,7 @@ def generate_blocks_reveal_sequence(
 
     out_frames_dir.mkdir(parents=True, exist_ok=True)
     num_frames = max(1, int(round(duration_sec * fps)))
+    inv_fps = 1.0 / float(fps)
 
     trans_time = min(0.85, max(0.30, duration_sec * 0.22))
     hold_end = max(trans_time + 0.10, duration_sec - trans_time)
@@ -449,8 +454,12 @@ def generate_blocks_reveal_sequence(
     t_out_m_sum = min(duration_sec, t_out_s_sum + max(0.22, trans_time * 0.55))
     t_out_e_sum = min(duration_sec, t_out_m_sum + max(0.18, trans_time * 0.45))
 
+    empty_rgba = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    full_mask_l = Image.new("L", (width, height), 255)
+    zero_mask_l = Image.new("L", (width, height), 0)
+
     for idx in range(num_frames):
-        t = idx / float(fps)
+        t = idx * inv_fps
         frame = Image.new("RGBA", (width, height), (0, 0, 0, 0))
 
         if top_enabled:
@@ -471,6 +480,9 @@ def generate_blocks_reveal_sequence(
                 t_out_mid=t_out_m_top,
                 t_out_end=t_out_e_top,
                 fps=fps,
+                empty_rgba=empty_rgba,
+                full_mask_l=full_mask_l,
+                zero_mask_l=zero_mask_l,
             )
             frame = Image.alpha_composite(frame, top_layer)
 
@@ -492,6 +504,9 @@ def generate_blocks_reveal_sequence(
                 t_out_mid=t_out_m_sub,
                 t_out_end=t_out_e_sub,
                 fps=fps,
+                empty_rgba=empty_rgba,
+                full_mask_l=full_mask_l,
+                zero_mask_l=zero_mask_l,
             )
             frame = Image.alpha_composite(frame, sub_layer)
 
@@ -513,11 +528,14 @@ def generate_blocks_reveal_sequence(
                 t_out_mid=t_out_m_sum,
                 t_out_end=t_out_e_sum,
                 fps=fps,
+                empty_rgba=empty_rgba,
+                full_mask_l=full_mask_l,
+                zero_mask_l=zero_mask_l,
             )
             frame = Image.alpha_composite(frame, sum_layer)
 
         frame_path = out_frames_dir / f"frame_{idx:04d}.png"
-        frame.save(frame_path, format="PNG", optimize=False)
+        frame.save(frame_path, format="PNG", compress_level=1)
 
     logger.info(
         f"[{SCRIPT_NAME}] Sequenza Pillow 'a_blocchi' generata: {num_frames} frame ({fps} fps) in '{out_frames_dir}'"
@@ -688,11 +706,13 @@ def parse_progress_ms(line: str) -> int | None:
     elif line.startswith("out_time="):
         val = line.split("=", 1)[1].strip()
         if val and val != "N/A":
-            try:
-                h, m, s = val.split(":")
-                return int(round((float(h) * 3600.0 + float(m) * 60.0 + float(s)) * 1000.0))
-            except ValueError:
-                return None
+            parts = val.split(":")
+            if len(parts) == 3:
+                try:
+                    h, m, s = parts
+                    return int(round((float(h) * 3600.0 + float(m) * 60.0 + float(s)) * 1000.0))
+                except ValueError:
+                    return None
     return None
 
 
@@ -700,13 +720,16 @@ def find_font_by_stem(extra_dir: Path, stem_target: str) -> Path | None:
     if not extra_dir.is_dir():
         return None
     stem_low = stem_target.strip().lower()
-    matches = sorted([
-        p for p in extra_dir.iterdir()
-        if p.is_file()
-        and p.stem.lower() == stem_low
-        and p.suffix.lower() in FONT_EXTS
-        and p.stat().st_size > 0
-    ])
+    matches: list[Path] = []
+    for p in extra_dir.iterdir():
+        if p.stem.lower() != stem_low or p.suffix.lower() not in FONT_EXTS:
+            continue
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                matches.append(p)
+        except OSError:
+            continue
+    matches.sort()
     return matches[0] if matches else None
 
 
@@ -714,12 +737,21 @@ def find_generic_font(extra_dir: Path) -> Path | None:
     if not extra_dir.is_dir():
         return None
     preferred_font = extra_dir / "font.ttf"
-    if preferred_font.is_file() and preferred_font.stat().st_size > 0:
-        return preferred_font
-    font_candidates = sorted([
-        p for p in extra_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in FONT_EXTS and p.stat().st_size > 0
-    ])
+    try:
+        if preferred_font.is_file() and preferred_font.stat().st_size > 0:
+            return preferred_font
+    except OSError:
+        pass
+    font_candidates: list[Path] = []
+    for p in extra_dir.iterdir():
+        if p.suffix.lower() not in FONT_EXTS:
+            continue
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                font_candidates.append(p)
+        except OSError:
+            continue
+    font_candidates.sort()
     return font_candidates[0] if font_candidates else None
 
 
@@ -727,23 +759,33 @@ def find_extra_assets(extra_dir: Path) -> tuple[Path | None, Path | None, Path |
     logo_path: Path | None = None
     if extra_dir.is_dir():
         preferred_logo = extra_dir / "logo.png"
-        if preferred_logo.is_file() and preferred_logo.stat().st_size > 0:
-            logo_path = preferred_logo
-        else:
-            logo_candidates = sorted([
-                p for p in extra_dir.iterdir()
-                if p.is_file()
-                and p.stem.lower() == "logo"
-                and p.suffix.lower() in LOGO_EXTS
-                and p.stat().st_size > 0
-            ])
-            if not logo_candidates:
-                logo_candidates = sorted([
-                    p for p in extra_dir.iterdir()
-                    if p.is_file() and p.suffix.lower() in LOGO_EXTS and p.stat().st_size > 0
-                ])
-            if logo_candidates:
-                logo_path = logo_candidates[0]
+        try:
+            if preferred_logo.is_file() and preferred_logo.stat().st_size > 0:
+                logo_path = preferred_logo
+        except OSError:
+            pass
+
+        if logo_path is None:
+            exact_logos: list[Path] = []
+            fallback_logos: list[Path] = []
+            for p in extra_dir.iterdir():
+                if p.suffix.lower() not in LOGO_EXTS:
+                    continue
+                try:
+                    if not p.is_file() or p.stat().st_size <= 0:
+                        continue
+                except OSError:
+                    continue
+                if p.stem.lower() == "logo":
+                    exact_logos.append(p)
+                else:
+                    fallback_logos.append(p)
+            exact_logos.sort()
+            fallback_logos.sort()
+            if exact_logos:
+                logo_path = exact_logos[0]
+            elif fallback_logos:
+                logo_path = fallback_logos[0]
 
     fallback_font = find_generic_font(extra_dir)
     font_title_path = find_font_by_stem(extra_dir, "font_title") or fallback_font
@@ -757,8 +799,11 @@ def resolve_system_fallback_font() -> Path | None:
         win_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
         for name in ("arialbd.ttf", "arial.ttf", "segoeui.ttf", "calibrib.ttf", "tahoma.ttf"):
             cand = win_dir / name
-            if cand.is_file() and cand.stat().st_size > 0:
-                return cand
+            try:
+                if cand.is_file() and cand.stat().st_size > 0:
+                    return cand
+            except OSError:
+                continue
     else:
         for cand_str in (
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -767,8 +812,11 @@ def resolve_system_fallback_font() -> Path | None:
             "/System/Library/Fonts/Helvetica.ttc",
         ):
             cand = Path(cand_str)
-            if cand.is_file() and cand.stat().st_size > 0:
-                return cand
+            try:
+                if cand.is_file() and cand.stat().st_size > 0:
+                    return cand
+            except OSError:
+                continue
     return None
 
 
@@ -779,12 +827,12 @@ def prepare_runtime_font(
     pid: int,
     logger: logging.Logger,
 ) -> Path | None:
-    selected = src_font if (src_font and src_font.is_file() and src_font.stat().st_size > 0) else resolve_system_fallback_font()
+    selected = src_font if (src_font and src_font.is_file()) else resolve_system_fallback_font()
     if not selected:
         return None
     ext = selected.suffix.lower() if selected.suffix else ".ttf"
     staged = tmp_dir / f"{role_prefix}_{pid}{ext}"
-    shutil.copy2(selected, staged)
+    copy_file_buffered(selected, staged)
     logger.info(f"[{SCRIPT_NAME}] Font '{role_prefix}' preparato: '{selected}' -> '{staged.name}'")
     return staged
 
@@ -1040,6 +1088,17 @@ def gestione_file_esistente(out_file: Path, auto: bool, logger: logging.Logger) 
         print(f"{RED}[!] Scelta non valida.{RESET}")
 
 
+def _append_unique_paths(target: list[Path], items: list[Path], seen: set[Path]) -> None:
+    for p in items:
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        if rp not in seen:
+            seen.add(rp)
+            target.append(p)
+
+
 def select_input_video(
     out_dir: Path,
     final_dir: Path,
@@ -1049,8 +1108,10 @@ def select_input_video(
     fmt_slug: str,
     auto: bool,
 ) -> Path | None:
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
     if is_non_highlights_mode(tipo_raw):
-        candidates: list[Path] = []
         if tipo_raw.strip().upper() not in NO_MUSIC_TYPES:
             music_final = find_stage_candidates(
                 [final_dir],
@@ -1060,56 +1121,42 @@ def select_input_video(
                 text=False,
                 logo=False,
             )
-            candidates.extend(music_final)
+            _append_unique_paths(candidates, music_final, seen)
         for cand in (
             out_dir / f"{tipo_slug}_{fmt_slug}_merged_orig.mp4",
             out_dir / f"{tipo_slug}_1080P_merged_orig.mp4",
         ):
-            if cand.is_file() and cand not in candidates:
-                candidates.append(cand)
-        if not candidates:
-            return None
-        if len(candidates) == 1 or auto:
-            return candidates[0]
-        print("\n--- SELEZIONE VIDEO SORGENTE ---")
-        for idx, p in enumerate(candidates, start=1):
-            print(f"  {idx}. {p.parent.name}/{p.name}")
-        while True:
-            sc = input(f"👉 Scegli video (1-{len(candidates)}) [INVIO = 1]: ").strip()
-            if sc == "":
-                return candidates[0]
-            if sc.isdigit() and 1 <= int(sc) <= len(candidates):
-                return candidates[int(sc) - 1]
-            print(f"{RED}[!] Scelta non valida.{RESET}")
+            try:
+                if cand.is_file() and cand.stat().st_size > 0:
+                    _append_unique_paths(candidates, [cand], seen)
+            except OSError:
+                continue
+    else:
+        for music_flag in (True, False):
+            found = find_stage_candidates(
+                [final_dir, tmp_dir],
+                tipo_slug,
+                fmt_slug,
+                music=music_flag,
+                text=False,
+                logo=False,
+            )
+            _append_unique_paths(candidates, found, seen)
 
-    existing: list[Path] = []
-    for music_flag in (True, False):
-        found = find_stage_candidates(
-            [final_dir, tmp_dir],
-            tipo_slug,
-            fmt_slug,
-            music=music_flag,
-            text=False,
-            logo=False,
-        )
-        for p in found:
-            if p not in existing:
-                existing.append(p)
-
-    if not existing:
+    if not candidates:
         return None
-    if len(existing) == 1 or auto:
-        return existing[0]
+    if len(candidates) == 1 or auto:
+        return candidates[0]
 
     print("\n--- SELEZIONE VIDEO SORGENTE ---")
-    for idx, p in enumerate(existing, start=1):
+    for idx, p in enumerate(candidates, start=1):
         print(f"  {idx}. {p.parent.name}/{p.name}")
     while True:
-        sc = input(f"👉 Scegli video (1-{len(existing)}) [INVIO = 1]: ").strip()
+        sc = input(f"👉 Scegli video (1-{len(candidates)}) [INVIO = 1]: ").strip()
         if sc == "":
-            return existing[0]
-        if sc.isdigit() and 1 <= int(sc) <= len(existing):
-            return existing[int(sc) - 1]
+            return candidates[0]
+        if sc.isdigit() and 1 <= int(sc) <= len(candidates):
+            return candidates[int(sc) - 1]
         print(f"{RED}[!] Scelta non valida.{RESET}")
 
 
@@ -1211,6 +1258,8 @@ def main() -> None:
     runtime_title_font: Path | None = None
     runtime_sub_font: Path | None = None
     runtime_sum_font: Path | None = None
+    proc = None
+    t_err = None
     try:
         runtime_title_font = prepare_runtime_font(raw_title_font, dirs["tmp"], "font_title", pid, logger)
         runtime_sub_font = prepare_runtime_font(raw_sub_font, dirs["tmp"], "font_sub_title", pid, logger)
@@ -1435,6 +1484,7 @@ def main() -> None:
 
         last_ms = 0
         last_pct = -1
+        inv_total_ms = (100.0 / total_ms) if total_ms > 0 else 0.0
         _emit_progress(0)
         with tqdm(total=max(1, total_ms), desc=f"11 | Overlay {fmt_slug}", unit="ms", unit_scale=True, colour="cyan", ncols=78) as bar:
             if proc.stdout:
@@ -1446,7 +1496,7 @@ def main() -> None:
                         if clamped > last_ms:
                             bar.update(clamped - last_ms)
                             last_ms = clamped
-                            pct = int(round((last_ms / total_ms) * 100.0))
+                            pct = int(round(last_ms * inv_total_ms))
                             if pct != last_pct:
                                 last_pct = pct
                                 _emit_progress(pct)
@@ -1458,7 +1508,8 @@ def main() -> None:
                             _emit_progress(100)
 
         rc = proc.wait()
-        t_err.join(timeout=5.0)
+        if t_err is not None:
+            t_err.join(timeout=5.0)
 
         if rc != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
             err_msg = " ".join(stderr_lines[-8:]) or f"returncode={rc}"
@@ -1473,8 +1524,20 @@ def main() -> None:
         size_mb = out_file.stat().st_size / (1024 * 1024)
         logger.info(f"[{SCRIPT_NAME}] Completato con successo: '{out_file}' ({size_mb:.2f} MB)")
     finally:
-        cleanup_temp_paths([tmp_out_file, runtime_title_font, runtime_sub_font, runtime_sum_font], logger)
-        shutil.rmtree(pil_frames_dir, ignore_errors=True)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        if t_err is not None and t_err.is_alive():
+            t_err.join(timeout=2.0)
+        cleanup_temp_paths([tmp_out_file, runtime_title_font, runtime_sub_font, runtime_sum_font, pil_frames_dir], logger)
 
 
 if __name__ == "__main__":
