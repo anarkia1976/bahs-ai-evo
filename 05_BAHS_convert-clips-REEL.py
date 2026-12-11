@@ -2,7 +2,6 @@ import os
 import re
 import sys
 import json
-import time
 import shutil
 import logging
 import argparse
@@ -14,7 +13,6 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 import cv2
-import numpy as np
 from tqdm import tqdm
 
 from bahs_core import (
@@ -31,6 +29,7 @@ from bahs_core import (
     check_ffmpeg_tools,
     cleanup_temp_paths,
     compute_system_resources,
+    copy_file_buffered,
     detect_gpu_and_encoder,
     enable_ansi_console,
     ensure_project_dirs,
@@ -194,7 +193,7 @@ def _download_single_weight(asset_name: str, dest_path: Path, tmp_dir: Path, log
         if not downloaded_path.is_file() or downloaded_path.stat().st_size == 0:
             return False
 
-        shutil.copy2(str(downloaded_path), str(staged_file))
+        copy_file_buffered(downloaded_path, staged_file)
         if not staged_file.is_file() or staged_file.stat().st_size == 0:
             return False
 
@@ -277,21 +276,29 @@ def trova_clip_1080p(out_dir: Path, tipo_slug: str) -> list[Path]:
         return []
 
     prefix = f"{tipo_slug}_1080P_clip_"
-    uniform_clips = sorted([
-        p for p in out_dir.iterdir()
-        if p.is_file() and p.suffix.lower() == ".mp4" and p.name.startswith(prefix) and p.stat().st_size > 0
-    ])
-    if uniform_clips:
-        return uniform_clips
+    uniform_clips: list[tuple[str, Path]] = []
+    legacy_clips: list[tuple[str, Path]] = []
 
-    return sorted([
-        p for p in out_dir.iterdir()
-        if p.is_file()
-        and p.suffix.lower() == ".mp4"
-        and p.stat().st_size > 0
-        and p.stem.lower().startswith("canestro_")
-        and not p.stem.lower().endswith("_reel")
-    ])
+    for p in out_dir.iterdir():
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if not p.is_file() or p.suffix.lower() != ".mp4" or st.st_size <= 0:
+            continue
+        if p.name.startswith(prefix):
+            uniform_clips.append((p.name, p))
+        else:
+            stem_low = p.stem.lower()
+            if stem_low.startswith("canestro_") and not stem_low.endswith("_reel"):
+                legacy_clips.append((p.name, p))
+
+    if uniform_clips:
+        uniform_clips.sort(key=lambda item: item[0])
+        return [item[1] for item in uniform_clips]
+
+    legacy_clips.sort(key=lambda item: item[0])
+    return [item[1] for item in legacy_clips]
 
 
 def crea_clip_1080p_se_mancano(
@@ -344,12 +351,19 @@ def crea_clip_1080p_se_mancano(
         encoding="utf-8",
         errors="replace",
     )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        if line.strip().startswith("[PROGRESS]"):
-            continue
-        print(line, end="", flush=True)
-    rc = proc.wait()
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if line.strip().startswith("[PROGRESS]"):
+                continue
+            print(line, end="", flush=True)
+        rc = proc.wait()
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
     if rc != 0:
         logger.error(f"[{SCRIPT_NAME}] '{SPLIT_SCRIPT_NAME}' terminato con codice {rc}.")
@@ -369,7 +383,16 @@ def probe_video_streams(path: Path) -> dict:
         "duration": 0.0,
         "has_audio": False,
     }
-    cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height,r_frame_rate,nb_frames", "-of", "json", str(path)]
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration:stream=codec_type,width,height,r_frame_rate,nb_frames",
+        "-of",
+        "json",
+        str(path),
+    ]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0 or not res.stdout.strip():
         return info
@@ -426,7 +449,7 @@ def compute_crop_box(center_x: float, frame_w: int, frame_h: int) -> tuple[int, 
     crop_w = max(2, crop_w - (crop_w % 2))
     crop_h = max(2, crop_h - (crop_h % 2))
 
-    half_w = crop_w / 2.0
+    half_w = crop_w * 0.5
     x1 = int(round(center_x - half_w))
     x1 = max(0, min(frame_w - crop_w, x1))
     y1 = max(0, (frame_h - crop_h) // 2)
@@ -448,106 +471,113 @@ def detect_centers_in_clip(
     if not cap.isOpened():
         raise RuntimeError(f"Impossibile aprire la clip '{clip_path.name}' con OpenCV.")
 
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or fallback_w or 1920)
-    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
-    default_cx = w / 2.0
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or fallback_w or 1920)
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
+        default_cx = w * 0.5
 
-    frames_cache: list = []
-    raw_ball_centers: dict[int, float] = {}
-    raw_ball_confs: dict[int, float] = {}
-    raw_person_centers: dict[int, float] = {}
-    raw_person_counts: dict[int, int] = {}
+        frames_cache: list = []
+        raw_ball_centers: dict[int, float] = {}
+        raw_ball_confs: dict[int, float] = {}
+        raw_person_centers: dict[int, float] = {}
+        raw_person_counts: dict[int, int] = {}
 
-    if verbose:
-        logger.info(
-            f"[{SCRIPT_NAME}] [VERBOSE] Avvio rilevamento su '{clip_path.name}' "
-            f"(risoluzione={w}x{h}, frame_stimati={total_frames}, conf={conf_thresh}, imgsz={imgsz}, gap_frames={gap_frames})."
-        )
+        if verbose:
+            logger.info(
+                f"[{SCRIPT_NAME}] [VERBOSE] Avvio rilevamento su '{clip_path.name}' "
+                f"(risoluzione={w}x{h}, frame_stimati={total_frames}, conf={conf_thresh}, imgsz={imgsz}, gap_frames={gap_frames})."
+            )
 
-    frame_idx = 0
-    while True:
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            break
-
-        frames_cache.append(frame)
-
-        predict_kwargs = {
-            "source": frame,
+        base_predict_kwargs = {
             "device": device_str,
             "conf": conf_thresh,
             "classes": [BALL_CLASS_ID, PERSON_CLASS_ID],
             "verbose": False,
         }
         if imgsz is not None:
-            predict_kwargs["imgsz"] = imgsz
+            base_predict_kwargs["imgsz"] = imgsz
 
-        results = model.predict(**predict_kwargs)
-        best_ball_x: float | None = None
-        best_ball_conf = -1.0
-        person_xs: list[tuple[float, float]] = []
+        frame_idx = 0
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
 
-        if results:
-            boxes = results[0].boxes
-            if boxes is not None and len(boxes) > 0:
-                xyxy_arr = boxes.xyxy.cpu().numpy()
-                cls_arr = boxes.cls.cpu().numpy().astype(int)
-                conf_arr = boxes.conf.cpu().numpy()
+            frames_cache.append(frame)
 
-                for box, cls_id, c_val in zip(xyxy_arr, cls_arr, conf_arr):
-                    x1_b, y1_b, x2_b, y2_b = float(box[0]), float(box[1]), float(box[2]), float(box[3])
-                    cx_b = 0.5 * (x1_b + x2_b)
-                    if cls_id == BALL_CLASS_ID and float(c_val) > best_ball_conf:
-                        best_ball_conf = float(c_val)
-                        best_ball_x = cx_b
-                    elif cls_id == PERSON_CLASS_ID:
-                        area_p = max(1.0, (x2_b - x1_b) * (y2_b - y1_b))
-                        person_xs.append((cx_b, area_p))
+            results = model.predict(source=frame, **base_predict_kwargs)
+            best_ball_x: float | None = None
+            best_ball_conf = -1.0
+            person_weighted_x = 0.0
+            person_total_area = 0.0
+            person_count_frame = 0
 
-        if best_ball_x is not None:
-            raw_ball_centers[frame_idx] = best_ball_x
-            raw_ball_confs[frame_idx] = best_ball_conf
-            if verbose and (frame_idx % 60 == 0 or frame_idx < 10):
+            if results:
+                boxes = results[0].boxes
+                if boxes is not None and len(boxes) > 0:
+                    xyxy_arr = boxes.xyxy.cpu().numpy()
+                    cls_arr = boxes.cls.cpu().numpy().astype(int)
+                    conf_arr = boxes.conf.cpu().numpy()
+
+                    for box, cls_id, c_val in zip(xyxy_arr, cls_arr, conf_arr):
+                        x1_b, y1_b, x2_b, y2_b = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+                        cx_b = 0.5 * (x1_b + x2_b)
+                        if cls_id == BALL_CLASS_ID:
+                            c_f = float(c_val)
+                            if c_f > best_ball_conf:
+                                best_ball_conf = c_f
+                                best_ball_x = cx_b
+                        elif cls_id == PERSON_CLASS_ID:
+                            area_p = max(1.0, (x2_b - x1_b) * (y2_b - y1_b))
+                            person_weighted_x += cx_b * area_p
+                            person_total_area += area_p
+                            person_count_frame += 1
+
+            if best_ball_x is not None:
+                raw_ball_centers[frame_idx] = best_ball_x
+                raw_ball_confs[frame_idx] = best_ball_conf
+                if verbose and (frame_idx % 60 == 0 or frame_idx < 10):
+                    logger.info(
+                        f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' frame {frame_idx}: "
+                        f"ball_detections=OK (cx={best_ball_x:.1f}, conf={best_ball_conf:.2f})."
+                    )
+            elif person_count_frame > 0 and person_total_area > 0:
+                p_cx = person_weighted_x / person_total_area
+                raw_person_centers[frame_idx] = p_cx
+                raw_person_counts[frame_idx] = person_count_frame
+                if verbose and (frame_idx % 60 == 0 or frame_idx < 10):
+                    logger.info(
+                        f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' frame {frame_idx}: "
+                        f"palla non rilevata -> fallback persone ({person_count_frame} rilevate, cx={p_cx:.1f})."
+                    )
+            elif verbose and (frame_idx % 60 == 0):
                 logger.info(
                     f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' frame {frame_idx}: "
-                    f"ball_detections=OK (cx={best_ball_x:.1f}, conf={best_ball_conf:.2f})."
+                    f"né palla né persone rilevate."
                 )
-        elif person_xs:
-            tot_area = sum(a for _, a in person_xs)
-            p_cx = sum(x * a for x, a in person_xs) / tot_area
-            raw_person_centers[frame_idx] = p_cx
-            raw_person_counts[frame_idx] = len(person_xs)
-            if verbose and (frame_idx % 60 == 0 or frame_idx < 10):
-                logger.info(
-                    f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' frame {frame_idx}: "
-                    f"palla non rilevata -> fallback persone ({len(person_xs)} rilevate, cx={p_cx:.1f})."
-                )
-        elif verbose and (frame_idx % 60 == 0):
-            logger.info(
-                f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' frame {frame_idx}: "
-                f"né palla né persone rilevate."
-            )
 
-        frame_idx += 1
-
-    cap.release()
+            frame_idx += 1
+    finally:
+        cap.release()
 
     actual_frames = max(len(frames_cache), total_frames, 1)
     detected_frames = sorted(raw_ball_centers.keys())
 
     interpolated: dict[int, float] = dict(raw_ball_centers)
     interpolated_frame_indices: list[int] = []
+    max_gap = max(1, gap_frames)
     for i in range(len(detected_frames) - 1):
         f_start = detected_frames[i]
         f_end = detected_frames[i + 1]
         dist = f_end - f_start
-        if 1 < dist <= max(1, gap_frames):
+        if 1 < dist <= max_gap:
             x_start = raw_ball_centers[f_start]
             x_end = raw_ball_centers[f_end]
+            inv_dist = 1.0 / dist
+            delta_x = x_end - x_start
             for f_mid in range(f_start + 1, f_end):
-                ratio = (f_mid - f_start) / dist
-                interpolated[f_mid] = x_start + ratio * (x_end - x_start)
+                interpolated[f_mid] = x_start + ((f_mid - f_start) * inv_dist) * delta_x
                 interpolated_frame_indices.append(f_mid)
 
     centers: list[float] = []
@@ -610,9 +640,10 @@ def detect_centers_in_clip(
             for f_i in range(actual_frames)
         ]
 
-    ball_pct = (ball_count / max(1, actual_frames)) * 100.0
-    person_pct = (person_count / max(1, actual_frames)) * 100.0
-    interp_pct = (interp_count / max(1, actual_frames)) * 100.0
+    inv_actual = 100.0 / max(1, actual_frames)
+    ball_pct = ball_count * inv_actual
+    person_pct = person_count * inv_actual
+    interp_pct = interp_count * inv_actual
 
     logger.info(
         f"[{SCRIPT_NAME}] Tracking '{clip_path.name}' ({w}x{h}, {actual_frames}f): "
@@ -661,10 +692,11 @@ def smooth_centers(centers: list[float], alpha: float) -> list[float]:
     if not centers:
         return []
     a = max(0.01, min(1.0, float(alpha)))
+    one_minus_a = 1.0 - a
     smoothed = [centers[0]]
     cur = centers[0]
     for val in centers[1:]:
-        cur = a * val + (1.0 - a) * cur
+        cur = a * val + one_minus_a * cur
         smoothed.append(cur)
     return smoothed
 
@@ -762,13 +794,15 @@ def export_verbose_troubleshoot_excel(
     for clip_name, st in all_clip_stats:
         total_f = max(1, int(st.get("frames", 1)))
         fps_val = float(st.get("fps") or 30.0)
+        inv_fps = 1.0 / max(1.0, fps_val)
+        inv_total_pct = 100.0 / total_f
         ball_det = int(st.get("ball_detections", 0))
         interp_f = int(st.get("interpolated_frames", 0))
         person_f = int(st.get("person_fallback_frames", 0))
         hold_f = int(st.get("hold_prev_frames", 0))
-        ball_pct = round((ball_det / total_f) * 100.0, 2)
-        interp_pct = round((interp_f / total_f) * 100.0, 2)
-        person_pct = round((person_f / total_f) * 100.0, 2)
+        ball_pct = round(ball_det * inv_total_pct, 2)
+        interp_pct = round(interp_f * inv_total_pct, 2)
+        person_pct = round(person_f * inv_total_pct, 2)
         max_raw_step = round(float(st.get("max_raw_step_px", 0.0)), 2)
         max_smooth_step = round(float(st.get("max_smooth_step_px", 0.0)), 2)
 
@@ -829,7 +863,7 @@ def export_verbose_troubleshoot_excel(
             ws_frames.append([
                 clip_name,
                 f_idx,
-                round(f_idx / max(1.0, fps_val), 3),
+                round(f_idx * inv_fps, 3),
                 src,
                 round(float(conf_val), 3) if conf_val is not None else None,
                 int(tr.get("persons_detected", 0)),
@@ -896,18 +930,20 @@ def render_reel_clip(
     if not writer.isOpened():
         return False, f"Impossibile inizializzare VideoWriter per '{raw_video_tmp.name}'."
 
-    default_cx = frame_w / 2.0
-    for idx, frame in enumerate(frames_cache):
-        cx = centers[idx] if idx < len(centers) else (centers[-1] if centers else default_cx)
-        x1, y1, cw, ch = compute_crop_box(cx, frame_w, frame_h)
-        cropped = frame[y1 : y1 + ch, x1 : x1 + cw]
-        if cropped.shape[1] != TARGET_W or cropped.shape[0] != TARGET_H:
-            resized = cv2.resize(cropped, (TARGET_W, TARGET_H), interpolation=cv2.INTER_LANCZOS4)
-        else:
-            resized = cropped
-        writer.write(resized)
-
-    writer.release()
+    try:
+        default_cx = frame_w * 0.5
+        interp_mode = cv2.INTER_AREA if (frame_h > TARGET_H or (frame_h * ASPECT_RATIO) > TARGET_W) else cv2.INTER_LINEAR
+        for idx, frame in enumerate(frames_cache):
+            cx = centers[idx] if idx < len(centers) else (centers[-1] if centers else default_cx)
+            x1, y1, cw, ch = compute_crop_box(cx, frame_w, frame_h)
+            cropped = frame[y1 : y1 + ch, x1 : x1 + cw]
+            if cropped.shape[1] != TARGET_W or cropped.shape[0] != TARGET_H:
+                resized = cv2.resize(cropped, (TARGET_W, TARGET_H), interpolation=interp_mode)
+            else:
+                resized = cropped
+            writer.write(resized)
+    finally:
+        writer.release()
 
     if not raw_video_tmp.is_file() or raw_video_tmp.stat().st_size == 0:
         cleanup_temp_paths([raw_video_tmp], logger)
@@ -935,8 +971,10 @@ def render_reel_clip(
         cmd.extend(["-c:v", "libx264", "-crf", "18", "-preset", preset, "-pix_fmt", "yuv420p"])
 
     cmd.extend(["-threads", str(max(1, threads)), "-movflags", "+faststart", str(tmp_out_file)])
-    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    cleanup_temp_paths([raw_video_tmp], logger)
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    finally:
+        cleanup_temp_paths([raw_video_tmp], logger)
 
     if proc.returncode != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
         err_msg = proc.stderr.strip() or f"returncode={proc.returncode}"
@@ -1086,6 +1124,7 @@ def main() -> None:
     workers = 1 if gpu_info["primary_device"].startswith("cuda") else min(len(active_clips), max(1, res["max_workers"] // 2))
     bar_lock = threading.Lock()
     total_active = len(active_clips)
+    inv_total = 1.0 / max(1, total_active)
     last_pct = -1
     stats_lock = threading.Lock()
     all_clip_stats: list[tuple[str, dict]] = []
@@ -1175,7 +1214,7 @@ def main() -> None:
                 with bar_lock:
                     bar.set_postfix_str(c_name)
                     bar.update(1)
-                    pct = int(round((bar.n / max(1, total_active)) * 100.0))
+                    pct = int(round(bar.n * inv_total * 100.0))
                     if pct != last_pct:
                         last_pct = pct
                         _emit_progress(pct)
