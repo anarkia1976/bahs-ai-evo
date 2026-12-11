@@ -13,6 +13,7 @@ from bahs_core import (
     YELLOW,
     RESET,
     check_ffmpeg_tools,
+    cleanup_temp_paths,
     compute_system_resources,
     disable_windows_quick_edit,
     enable_ansi_console,
@@ -39,14 +40,19 @@ def _emit_progress(pct: int) -> None:
 
 def get_video_duration(video_path: Path) -> float | None:
     cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
         str(video_path),
     ]
     try:
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-        return float(res.stdout.strip())
+        val = float((res.stdout or "").strip())
+        return val if val > 0 else None
     except Exception:
         return None
 
@@ -88,33 +94,41 @@ def resolve_source_video_with_fallback(
 
 
 def trova_clip_esistenti(dir_out: Path, tipo_slug: str, fmt_slug: str = SOURCE_CLIP_FORMAT) -> list[Path]:
-    return sorted(dir_out.glob(f"{tipo_slug}_{fmt_slug}_clip_*.mp4"))
+    return sorted(
+        (p for p in dir_out.glob(f"{tipo_slug}_{fmt_slug}_clip_*.mp4") if p.is_file()),
+        key=lambda p: p.name,
+    )
 
 
-def chiedi_tempi_taglio(default_before: float = DEFAULT_BUFFER_BEFORE, default_after: float = DEFAULT_BUFFER_AFTER) -> tuple[float, float]:
-    raw_before = input(f"⏱️  Secondi PRIMA del timestamp [INVIO = {default_before:g}]: ").strip().replace(",", ".")
-    raw_after = input(f"⏱️  Secondi DOPO il timestamp  [INVIO = {default_after:g}]: ").strip().replace(",", ".")
-
+def _parse_positive_float(raw: str, fallback: float, allow_zero: bool) -> float:
+    cleaned = raw.strip().replace(",", ".")
+    if not cleaned:
+        return fallback
     try:
-        before_val = float(raw_before) if raw_before else default_before
-        if before_val < 0:
-            before_val = default_before
+        val = float(cleaned)
     except ValueError:
-        before_val = default_before
+        return fallback
+    if allow_zero:
+        return val if val >= 0 else fallback
+    return val if val > 0 else fallback
 
-    try:
-        after_val = float(raw_after) if raw_after else default_after
-        if after_val <= 0:
-            after_val = default_after
-    except ValueError:
-        after_val = default_after
 
+def chiedi_tempi_taglio(
+    default_before: float = DEFAULT_BUFFER_BEFORE,
+    default_after: float = DEFAULT_BUFFER_AFTER,
+) -> tuple[float, float]:
+    raw_before = input(f"⏱️  Secondi PRIMA del timestamp [INVIO = {default_before:g}]: ")
+    raw_after = input(f"⏱️  Secondi DOPO il timestamp  [INVIO = {default_after:g}]: ")
+
+    before_val = _parse_positive_float(raw_before, default_before, allow_zero=True)
+    after_val = _parse_positive_float(raw_after, default_after, allow_zero=False)
     return before_val, after_val
 
 
 def extract_clip(
     input_video: Path,
     timestamp: str,
+    center_sec: float,
     out_clip: Path,
     tmp_dir: Path,
     buffer_before: float,
@@ -122,28 +136,38 @@ def extract_clip(
     res: dict,
     logger: logging.Logger,
 ) -> tuple[bool, str]:
-    center_sec = parse_time_to_seconds(timestamp)
-    if center_sec is None:
-        return False, f"{out_clip.name}: timestamp non valido ('{timestamp}')"
-
     start_sec = max(0.0, center_sec - buffer_before)
     tmp_clip = tmp_dir / f"{out_clip.stem}_{os.getpid()}_{threading.get_ident()}.part.mp4"
 
     cmd = [
         "ffmpeg",
         "-nostdin",
-        "-loglevel", "error",
-        "-ss", f"{start_sec:.3f}",
-        "-i", str(input_video),
-        "-t", f"{duration:.3f}",
-        "-c:v", "libx264",
-        "-preset", res["preset"],
-        "-crf", "18",
-        "-pix_fmt", "yuv420p",
-        "-threads", str(res["threads_per_worker"]),
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-avoid_negative_ts", "make_zero",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{start_sec:.3f}",
+        "-i",
+        str(input_video),
+        "-t",
+        f"{duration:.3f}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        res["preset"],
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-threads",
+        str(res["threads_per_worker"]),
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-movflags",
+        "+faststart",
         "-y",
         str(tmp_clip),
     ]
@@ -151,22 +175,21 @@ def extract_clip(
         proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if proc.returncode == 0 and tmp_clip.is_file() and tmp_clip.stat().st_size > 0:
             os.replace(tmp_clip, out_clip)
-            logger.info(f"[{SCRIPT_NAME}] Clip creata: '{out_clip.name}' (ts={timestamp}, start={start_sec:.2f}s, dur={duration:.2f}s)")
+            logger.info(
+                f"[{SCRIPT_NAME}] Clip creata: '{out_clip.name}' "
+                f"(ts={timestamp}, start={start_sec:.2f}s, dur={duration:.2f}s)"
+            )
             return True, ""
         err_detail = proc.stderr.strip() or f"returncode={proc.returncode}"
         logger.error(f"[{SCRIPT_NAME}] Errore taglio clip '{out_clip.name}' (ts={timestamp}, rc={proc.returncode}): {err_detail}")
         return False, f"{out_clip.name}: {err_detail}"
     finally:
-        if tmp_clip.exists():
-            try:
-                tmp_clip.unlink()
-            except Exception:
-                pass
+        cleanup_temp_paths([tmp_clip], logger)
 
 
 def esegui_taglio_parallelo(
     video_path: Path,
-    basket_times: list[str],
+    timed_items: list[tuple[str, float]],
     dirs: dict[str, Path],
     tipo_slug: str,
     fmt_slug: str,
@@ -178,8 +201,9 @@ def esegui_taglio_parallelo(
     ok_cnt = err_cnt = 0
     errors_list: list[str] = []
     bar_lock = threading.Lock()
-    workers = res["norm_workers"]
-    total_clips = len(basket_times)
+    total_clips = len(timed_items)
+    workers = min(res["norm_workers"], max(1, total_clips))
+    inv_total = 1.0 / max(1, total_clips)
     last_pct = -1
 
     sys.stdout.flush()
@@ -188,13 +212,14 @@ def esegui_taglio_parallelo(
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {}
-        for idx, ts in enumerate(basket_times, start=1):
+        for idx, (ts, center_sec) in enumerate(timed_items, start=1):
             ts_slug = ts.replace(":", "-")
             out_clip = dirs["out"] / f"{tipo_slug}_{fmt_slug}_clip_{idx:02d}_{ts_slug}.mp4"
             fut = pool.submit(
                 extract_clip,
                 video_path,
                 ts,
+                center_sec,
                 out_clip,
                 dirs["tmp"],
                 buffer_before,
@@ -222,7 +247,7 @@ def esegui_taglio_parallelo(
                         errors_list.append(err_msg)
                     bar.set_postfix({"ok": ok_cnt, "err": err_cnt})
                     bar.update(1)
-                    pct = int(round((bar.n / max(1, total_clips)) * 100.0))
+                    pct = int(round(bar.n * inv_total * 100.0))
                     if pct != last_pct:
                         last_pct = pct
                         _emit_progress(pct)
@@ -313,33 +338,40 @@ def main() -> None:
         logger.error(f"[{SCRIPT_NAME}] Timestamp mancanti o non validi in '{dirs['out']}'.")
         sys.exit(1)
 
-    vid_dur = get_video_duration(video_path)
-    logger.info(f"[{SCRIPT_NAME}] Video sorgente='{video_path}' (durata={vid_dur}) | file_ts='{ts_source_path}' (voci={len(basket_times)})")
-    if vid_dur:
-        valid_times = [t for t in basket_times if (parse_time_to_seconds(t) or 0.0) <= vid_dur]
-        if len(valid_times) != len(basket_times):
-            logger.warning(f"[{SCRIPT_NAME}] Scartati {len(basket_times) - len(valid_times)} timestamp oltre durata video ({vid_dur:.2f}s).")
-        basket_times = valid_times
+    parsed_items: list[tuple[str, float]] = []
+    for ts in basket_times:
+        sec = parse_time_to_seconds(ts)
+        if sec is not None:
+            parsed_items.append((ts, sec))
 
-    if not basket_times:
+    vid_dur = get_video_duration(video_path)
+    logger.info(f"[{SCRIPT_NAME}] Video sorgente='{video_path}' (durata={vid_dur}) | file_ts='{ts_source_path}' (voci={len(parsed_items)})")
+    if vid_dur is not None:
+        filtered_items = [(ts, sec) for ts, sec in parsed_items if sec <= vid_dur]
+        if len(filtered_items) != len(parsed_items):
+            logger.warning(f"[{SCRIPT_NAME}] Scartati {len(parsed_items) - len(filtered_items)} timestamp oltre durata video ({vid_dur:.2f}s).")
+        parsed_items = filtered_items
+
+    if not parsed_items:
         print(f"\n{RED}[X] [{SCRIPT_NAME}] Nessun timestamp valido rispetto alla durata del video.{RESET}", file=sys.stderr, flush=True)
         logger.error(f"[{SCRIPT_NAME}] Nessun timestamp valido rispetto alla durata video ({vid_dur}).")
         sys.exit(1)
 
     if args.auto:
-        buffer_before, buffer_after = float(args.before), float(args.after)
+        buffer_before = max(0.0, float(args.before))
+        buffer_after = float(args.after) if float(args.after) > 0 else DEFAULT_BUFFER_AFTER
     else:
         buffer_before, buffer_after = chiedi_tempi_taglio(args.before, args.after)
 
     clip_duration = buffer_before + buffer_after
     logger.info(
-        f"[{SCRIPT_NAME}] Avvio taglio {len(basket_times)} clip {clip_fmt_slug} (prima={buffer_before}s, dopo={buffer_after}s, tot={clip_duration}s) "
-        f"su {res['norm_workers']} worker (threads_per_worker={res['threads_per_worker']})."
+        f"[{SCRIPT_NAME}] Avvio taglio {len(parsed_items)} clip {clip_fmt_slug} (prima={buffer_before}s, dopo={buffer_after}s, tot={clip_duration}s) "
+        f"su {min(res['norm_workers'], max(1, len(parsed_items)))} worker (threads_per_worker={res['threads_per_worker']})."
     )
 
     ok_cnt, err_cnt, errors_list = esegui_taglio_parallelo(
         video_path=video_path,
-        basket_times=basket_times,
+        timed_items=parsed_items,
         dirs=dirs,
         tipo_slug=tipo_slug,
         fmt_slug=clip_fmt_slug,
@@ -349,10 +381,10 @@ def main() -> None:
         logger=logger,
     )
 
-    logger.info(f"[{SCRIPT_NAME}] Completato: ok={ok_cnt}/{len(basket_times)}, err={err_cnt}")
+    logger.info(f"[{SCRIPT_NAME}] Completato: ok={ok_cnt}/{len(parsed_items)}, err={err_cnt}")
 
     if err_cnt > 0:
-        print(f"\n{RED}[X] [{SCRIPT_NAME}] Errori durante il taglio di {err_cnt}/{len(basket_times)} clip (log: {log_file.name}):{RESET}", file=sys.stderr, flush=True)
+        print(f"\n{RED}[X] [{SCRIPT_NAME}] Errori durante il taglio di {err_cnt}/{len(parsed_items)} clip (log: {log_file.name}):{RESET}", file=sys.stderr, flush=True)
         for e in errors_list[:5]:
             print(f"{RED}   • {e}{RESET}", file=sys.stderr, flush=True)
 
