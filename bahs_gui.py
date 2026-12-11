@@ -44,7 +44,9 @@ from bahs_core import (
     FONT_EXTS,
     LOGO_EXTS,
     NO_MUSIC_TYPES,
+    cleanup_temp_paths,
     compute_system_resources,
+    copy_file_buffered,
     ensure_project_dirs,
     has_valid_timestamps,
     normalize_format,
@@ -254,6 +256,11 @@ class TransitionPreviewBox(ttk.Frame):
         self._phase = 0.0
         self._after_id: str | None = None
         self._photo: ImageTk.PhotoImage | None = None
+        self._base_pair: tuple[Image.Image, Image.Image] | None = None
+        self._last_eff: str | None = None
+        self._last_flash: bool | None = None
+        self._last_step_bucket: int | None = None
+        self._last_rendered: Image.Image | None = None
 
         border_col = "#3e444a" if HAS_TTKB else "#94a3b8"
         bg_col = "#0f172a" if HAS_TTKB else "#1e293b"
@@ -293,6 +300,9 @@ class TransitionPreviewBox(ttk.Frame):
 
     def _reset_loop(self) -> None:
         self._phase = 0.0
+        self._last_eff = None
+        self._last_flash = None
+        self._last_step_bucket = None
 
     def _on_destroy(self, _event=None) -> None:
         if self._after_id is not None:
@@ -303,6 +313,9 @@ class TransitionPreviewBox(ttk.Frame):
             self._after_id = None
 
     def _make_clip_frames(self) -> tuple[Image.Image, Image.Image]:
+        if self._base_pair is not None:
+            return self._base_pair
+
         img_a = Image.new("RGB", (self.w, self.h), (30, 64, 175))
         img_b = Image.new("RGB", (self.w, self.h), (194, 65, 12))
 
@@ -321,7 +334,8 @@ class TransitionPreviewBox(ttk.Frame):
 
         db.rectangle([self.w - 54, 6, self.w - 6, 22], fill=(15, 23, 42))
         db.text((self.w - 49, 9), "CLIP B", fill=(254, 215, 170))
-        return img_a, img_b
+        self._base_pair = (img_a, img_b)
+        return self._base_pair
 
     def _render_transition(self, eff: str, p: float, flash_on: bool) -> Image.Image:
         img_a, img_b = self._make_clip_frames()
@@ -466,10 +480,8 @@ class TransitionPreviewBox(ttk.Frame):
         flash_on = bool(self.flash_var.get()) if self.flash_var is not None else False
 
         cycle_pos = self._phase % 1.35
-        if cycle_pos <= 1.0:
-            prog = cycle_pos
-        else:
-            prog = 1.0
+        prog = cycle_pos if cycle_pos <= 1.0 else 1.0
+        step_bucket = int(round(prog * 24.0))
 
         if raw == "cycle_mix":
             pool_idx = int(self._phase // 1.35) % len(CYCLE_PREVIEW_POOL)
@@ -484,10 +496,19 @@ class TransitionPreviewBox(ttk.Frame):
             cap_text = f"{raw} (loop)"
 
         if HAS_PIL:
-            frame = self._render_transition(eff, prog, flash_on)
-            self._photo = ImageTk.PhotoImage(frame)
-            self.canvas.delete("all")
-            self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
+            if (
+                self._last_rendered is None
+                or eff != self._last_eff
+                or flash_on != self._last_flash
+                or step_bucket != self._last_step_bucket
+            ):
+                self._last_rendered = self._render_transition(eff, step_bucket / 24.0, flash_on)
+                self._photo = ImageTk.PhotoImage(self._last_rendered)
+                self._last_eff = eff
+                self._last_flash = flash_on
+                self._last_step_bucket = step_bucket
+                self.canvas.delete("all")
+                self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
         else:
             self.canvas.delete("all")
             self.canvas.create_rectangle(0, 0, int(self.w * (1.0 - prog)), self.h, fill="#1e40af", outline="")
@@ -495,7 +516,7 @@ class TransitionPreviewBox(ttk.Frame):
 
         self.caption_lbl.configure(text=cap_text)
         self._phase += 0.045
-        self._after_id = self.after(45, self._tick)
+        self._after_id = self.after(55, self._tick)
 
 
 class BahsGuiApp(BaseWindow):
@@ -832,11 +853,11 @@ class BahsGuiApp(BaseWindow):
             self._append_log(f"[GUI][WARN] Impossibile caricare impostazioni: {exc}\n")
 
     def _on_close_save_settings(self) -> None:
+        base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
         if self.current_proc is not None and self.current_proc.poll() is None:
-            base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
             self._terminate_process_tree(self.current_proc)
             self._kill_project_ffmpeg_processes(base_dir)
-            self._cleanup_video_temp_files(base_dir)
+        self._cleanup_video_temp_files(base_dir)
         self._stop_music_playback()
         self._save_settings()
         self.destroy()
@@ -1583,10 +1604,17 @@ class BahsGuiApp(BaseWindow):
         in_dir = base_dir / "IN"
         if not in_dir.is_dir():
             return []
-        return sorted([
-            p for p in in_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in VIDEO_EXTS and p.stat().st_size > 0
-        ])
+        result: list[Path] = []
+        for p in in_dir.iterdir():
+            if p.suffix.lower() not in VIDEO_EXTS:
+                continue
+            try:
+                if p.is_file() and p.stat().st_size > 0:
+                    result.append(p)
+            except OSError:
+                continue
+        result.sort()
+        return result
 
     def _has_1080p_clips(self, base_dir: Path, tipo_raw: str) -> bool:
         out_dir = base_dir / "OUT"
@@ -1594,19 +1622,20 @@ class BahsGuiApp(BaseWindow):
             return False
         tipo_slug = sanitize_slug(tipo_raw)
         prefix = f"{tipo_slug}_1080P_clip_"
-        if any(
-            p.is_file() and p.suffix.lower() == ".mp4" and p.name.startswith(prefix) and p.stat().st_size > 0
-            for p in out_dir.iterdir()
-        ):
-            return True
-        return any(
-            p.is_file()
-            and p.suffix.lower() == ".mp4"
-            and p.stat().st_size > 0
-            and p.stem.lower().startswith("canestro_")
-            and not p.stem.lower().endswith("_reel")
-            for p in out_dir.iterdir()
-        )
+        for p in out_dir.iterdir():
+            if p.suffix.lower() != ".mp4":
+                continue
+            try:
+                if not p.is_file() or p.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+            if p.name.startswith(prefix):
+                return True
+            stem_low = p.stem.lower()
+            if stem_low.startswith("canestro_") and not stem_low.endswith("_reel"):
+                return True
+        return False
 
     def _refresh_in_videos_status(self) -> None:
         root = Path(self.base_dir_var.get().strip() or ".").resolve()
@@ -1674,7 +1703,7 @@ class BahsGuiApp(BaseWindow):
                 self._set_status_from_worker("in_corso", progress_pct=pct)
                 dest = in_dir / src.name
                 self._append_log(f"[IN] Copia in corso ({idx}/{total_files}): {src.name}...\n")
-                shutil.copy2(str(src), str(dest))
+                copy_file_buffered(src, dest)
                 copied.append(dest.name)
                 done_pct = int(round((idx / max(1, total_files)) * 100.0))
                 self._set_status_from_worker("in_corso", progress_pct=done_pct)
@@ -1719,19 +1748,12 @@ class BahsGuiApp(BaseWindow):
         if not confirm:
             return
 
-        removed = 0
-        for item in items:
-            try:
-                if item.is_dir():
-                    shutil.rmtree(item)
-                else:
-                    item.unlink()
-                removed += 1
-            except Exception as exc:
-                self._append_log(f"[IN][WARN] Impossibile rimuovere {item.name}: {exc}\n")
-
+        cleanup_temp_paths(items, self._append_log_line)
         self._refresh_in_videos_status()
-        self._append_log(f"[IN] Cartella IN/ svuotata ({removed} elementi rimossi).\n")
+        self._append_log(f"[IN] Cartella IN/ svuotata ({len(items)} elementi elaborati).\n")
+
+    def _append_log_line(self, msg: str) -> None:
+        self._append_log(f"{msg}\n")
 
     def _clean_workspace_dirs(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
@@ -1762,18 +1784,17 @@ class BahsGuiApp(BaseWindow):
             if not d.is_dir():
                 d.mkdir(parents=True, exist_ok=True)
                 continue
+            to_remove: list[Path] = []
             for item in d.iterdir():
                 try:
                     if active_log_resolved is not None and item.resolve() == active_log_resolved:
                         skipped_active_log = True
                         continue
-                    if item.is_dir():
-                        shutil.rmtree(item)
-                    else:
-                        item.unlink()
-                    cleaned_count += 1
-                except Exception as exc:
-                    self._append_log(f"[CLEAN][WARN] Impossibile rimuovere {item.name}: {exc}\n")
+                except OSError:
+                    pass
+                to_remove.append(item)
+            cleanup_temp_paths(to_remove, self._append_log_line)
+            cleaned_count += len(to_remove)
             d.mkdir(parents=True, exist_ok=True)
 
         msg = f"[CLEAN] Pulizia completata ({cleaned_count} elementi rimossi da TMP/, OUT/, FINAL/, LOG/)."
@@ -1817,21 +1838,20 @@ class BahsGuiApp(BaseWindow):
             if not d.is_dir():
                 d.mkdir(parents=True, exist_ok=True)
                 continue
+            to_remove: list[Path] = []
             for item in d.iterdir():
                 try:
                     if active_log_resolved is not None and item.resolve() == active_log_resolved:
                         skipped_active_log = True
                         continue
-                    if self._is_timestamp_txt_file(item):
-                        kept_ts.append(f"{sub}/{item.name}")
-                        continue
-                    if item.is_dir():
-                        shutil.rmtree(item)
-                    else:
-                        item.unlink()
-                    cleaned_count += 1
-                except Exception as exc:
-                    self._append_log(f"[CLEAN][WARN] Impossibile rimuovere {item.name}: {exc}\n")
+                except OSError:
+                    pass
+                if self._is_timestamp_txt_file(item):
+                    kept_ts.append(f"{sub}/{item.name}")
+                    continue
+                to_remove.append(item)
+            cleanup_temp_paths(to_remove, self._append_log_line)
+            cleaned_count += len(to_remove)
             d.mkdir(parents=True, exist_ok=True)
 
         msg = (
@@ -1842,62 +1862,75 @@ class BahsGuiApp(BaseWindow):
             msg += f" Saltato log attivo: {self.gui_log_file.name}."
         self._append_log(msg + "\n")
 
+    def _scan_extra_folder(self, extra_dir: Path) -> tuple[
+        Path | None,
+        Path | None,
+        dict[str, Path],
+    ]:
+        if not extra_dir.is_dir():
+            return None, None, {}
+
+        preferred_logo: Path | None = None
+        exact_logos: list[Path] = []
+        preferred_font: Path | None = None
+        generic_fonts: list[Path] = []
+        role_fonts: dict[str, Path] = {}
+
+        for p in extra_dir.iterdir():
+            try:
+                if not p.is_file() or p.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+
+            suf_low = p.suffix.lower()
+            stem_low = p.stem.lower()
+
+            if suf_low in LOGO_EXTS and stem_low == "logo":
+                if p.name.lower() == "logo.png":
+                    preferred_logo = p
+                exact_logos.append(p)
+
+            if suf_low in FONT_EXTS:
+                if p.name.lower() == "font.ttf":
+                    preferred_font = p
+                generic_fonts.append(p)
+                if stem_low in ("font_title", "font_sub_title", "font_summary") and stem_low not in role_fonts:
+                    role_fonts[stem_low] = p
+
+        exact_logos.sort()
+        generic_fonts.sort()
+
+        logo_path = preferred_logo or (exact_logos[0] if exact_logos else None)
+        fallback_font = preferred_font or (generic_fonts[0] if generic_fonts else None)
+        return logo_path, fallback_font, role_fonts
+
     def _find_extra_logo(self, base_dir: Path) -> Path | None:
-        extra_dir = base_dir / "EXTRA"
-        if not extra_dir.is_dir():
-            return None
-        preferred = extra_dir / "logo.png"
-        if preferred.is_file() and preferred.stat().st_size > 0:
-            return preferred
-        logos = sorted([
-            p for p in extra_dir.iterdir()
-            if p.is_file()
-            and p.stem.lower() == "logo"
-            and p.suffix.lower() in LOGO_EXTS
-            and p.stat().st_size > 0
-        ])
-        return logos[0] if logos else None
-
-    def _find_font_by_stem(self, extra_dir: Path, stem_target: str) -> Path | None:
-        if not extra_dir.is_dir():
-            return None
-        stem_low = stem_target.strip().lower()
-        fonts = sorted([
-            p for p in extra_dir.iterdir()
-            if p.is_file()
-            and p.stem.lower() == stem_low
-            and p.suffix.lower() in FONT_EXTS
-            and p.stat().st_size > 0
-        ])
-        return fonts[0] if fonts else None
-
-    def _find_extra_font_fallback(self, extra_dir: Path) -> Path | None:
-        if not extra_dir.is_dir():
-            return None
-        preferred = extra_dir / "font.ttf"
-        if preferred.is_file() and preferred.stat().st_size > 0:
-            return preferred
-        fonts = sorted([
-            p for p in extra_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in FONT_EXTS and p.stat().st_size > 0
-        ])
-        return fonts[0] if fonts else None
+        logo_path, _, _ = self._scan_extra_folder(base_dir / "EXTRA")
+        return logo_path
 
     def _resolve_role_fonts(self, extra_dir: Path) -> tuple[Path | None, Path | None, Path | None]:
-        fallback = self._find_extra_font_fallback(extra_dir)
-        font_title = self._find_font_by_stem(extra_dir, "font_title") or fallback
-        font_sub_title = self._find_font_by_stem(extra_dir, "font_sub_title") or fallback
-        font_summary = self._find_font_by_stem(extra_dir, "font_summary") or fallback
-        return font_title, font_sub_title, font_summary
+        _, fallback, role_fonts = self._scan_extra_folder(extra_dir)
+        return (
+            role_fonts.get("font_title") or fallback,
+            role_fonts.get("font_sub_title") or fallback,
+            role_fonts.get("font_summary") or fallback,
+        )
 
     def _find_extra_music(self, base_dir: Path) -> Path | None:
         music_dir = base_dir / "MUSIC"
         if not music_dir.is_dir():
             return None
-        tracks = sorted([
-            p for p in music_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in MUSIC_EXTS and p.stat().st_size > 0
-        ])
+        tracks: list[Path] = []
+        for p in music_dir.iterdir():
+            if p.suffix.lower() not in MUSIC_EXTS:
+                continue
+            try:
+                if p.is_file() and p.stat().st_size > 0:
+                    tracks.append(p)
+            except OSError:
+                continue
+        tracks.sort()
         return tracks[0] if tracks else None
 
     def _load_scaled_photo(
@@ -2127,8 +2160,10 @@ class BahsGuiApp(BaseWindow):
         root = Path(self.base_dir_var.get().strip() or ".").resolve()
         extra_dir = root / "EXTRA"
 
-        logo_file = self._find_extra_logo(root)
-        font_title_file, font_sub_file, font_sum_file = self._resolve_role_fonts(extra_dir)
+        logo_file, fallback_font, role_fonts = self._scan_extra_folder(extra_dir)
+        font_title_file = role_fonts.get("font_title") or fallback_font
+        font_sub_file = role_fonts.get("font_sub_title") or fallback_font
+        font_sum_file = role_fonts.get("font_summary") or fallback_font
         music_file = self._find_extra_music(root)
 
         if hasattr(self, "asset_logo_lbl"):
@@ -2225,7 +2260,7 @@ class BahsGuiApp(BaseWindow):
             moved = self._backup_existing_files(backup_dir, existing_logos, stamp)
             ext = src_path.suffix.lower() if src_path.suffix.lower() in LOGO_EXTS else ".png"
             target_path = extra_dir / f"logo{ext}"
-            shutil.copy2(str(src_path), str(target_path))
+            copy_file_buffered(src_path, target_path)
             self._refresh_extra_logo()
             self._refresh_extra_assets_status()
             if moved:
@@ -2241,7 +2276,7 @@ class BahsGuiApp(BaseWindow):
             moved = self._backup_existing_files(backup_dir, existing_role_fonts, stamp)
             ext = src_path.suffix.lower() if src_path.suffix.lower() in FONT_EXTS else ".ttf"
             target_path = extra_dir / f"{kind}{ext}"
-            shutil.copy2(str(src_path), str(target_path))
+            copy_file_buffered(src_path, target_path)
             self._refresh_extra_assets_status()
             if moved:
                 self._append_log(f"[EXTRA] Backup in EXTRA/BACKUP/: {', '.join(moved)}\n")
@@ -2249,16 +2284,14 @@ class BahsGuiApp(BaseWindow):
         else:
             self._stop_music_playback()
             music_dir.mkdir(parents=True, exist_ok=True)
-            removed_mp3: list[str] = []
-            for p in music_dir.iterdir():
-                if p.is_file() and p.suffix.lower() == ".mp3":
-                    try:
-                        p.unlink()
-                        removed_mp3.append(p.name)
-                    except Exception as exc:
-                        self._append_log(f"[MUSIC][WARN] Impossibile rimuovere {p.name}: {exc}\n")
+            old_mp3 = [
+                p for p in music_dir.iterdir()
+                if p.is_file() and p.suffix.lower() == ".mp3"
+            ]
+            removed_mp3 = [p.name for p in old_mp3]
+            cleanup_temp_paths(old_mp3, self._append_log_line)
             target_path = music_dir / src_path.name
-            shutil.copy2(str(src_path), str(target_path))
+            copy_file_buffered(src_path, target_path)
             self._refresh_extra_assets_status()
             if removed_mp3:
                 self._append_log(f"[MUSIC] Rimossi file .mp3 precedenti: {', '.join(removed_mp3)}\n")
@@ -3170,22 +3203,12 @@ class BahsGuiApp(BaseWindow):
             except Exception:
                 pass
 
-        removed_files = 0
-        failed_files: list[str] = []
-        for item in log_dir.iterdir():
-            try:
-                if item.is_dir():
-                    shutil.rmtree(item)
-                else:
-                    item.unlink()
-                removed_files += 1
-            except Exception as exc:
-                failed_files.append(f"{item.name} ({exc})")
+        log_items = list(log_dir.iterdir())
+        cleanup_temp_paths(log_items, self._append_log_line)
+        removed_files = len(log_items)
 
         self.gui_log_file = None
-        self._append_log(f"[GUI] Log pulito ({removed_files} file/elementi rimossi da LOG/).\n")
-        for err in failed_files:
-            self._append_log(f"[GUI][WARN] Impossibile rimuovere {err}\n")
+        self._append_log(f"[GUI] Log pulito ({removed_files} file/elementi elaborati in LOG/).\n")
 
         try:
             logger, log_file = setup_step_logger(log_dir, "BAHS_GUI")
@@ -3468,7 +3491,8 @@ class BahsGuiApp(BaseWindow):
         return killed
 
     def _cleanup_video_temp_files(self, base_dir: Path) -> int:
-        removed = 0
+        to_remove: list[Path] = []
+        seen: set[Path] = set()
         target_dirs = [
             base_dir / "TMP",
             base_dir / "OUT",
@@ -3479,20 +3503,15 @@ class BahsGuiApp(BaseWindow):
                 continue
             for pattern in TEMP_VIDEO_PATTERNS:
                 for item in folder.glob(pattern):
-                    try:
-                        if item.is_file():
-                            item.unlink()
-                            removed += 1
-                    except Exception:
-                        pass
+                    if item.is_file() and item not in seen:
+                        seen.add(item)
+                        to_remove.append(item)
             for sub in folder.glob("pil_blocks_*"):
-                if sub.is_dir():
-                    try:
-                        shutil.rmtree(sub, ignore_errors=True)
-                        removed += 1
-                    except Exception:
-                        pass
-        return removed
+                if sub.is_dir() and sub not in seen:
+                    seen.add(sub)
+                    to_remove.append(sub)
+        cleanup_temp_paths(to_remove, self._append_log_line)
+        return len(to_remove)
 
     def _stop_process(self) -> None:
         self.stop_requested = True
