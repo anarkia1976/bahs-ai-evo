@@ -21,6 +21,7 @@ DEFAULT_SUB_TEXT = "CAMPIONATO - TEAM vs TEAM"
 DEFAULT_SUMMARY_TEXT = ""
 DEFAULT_FORMAT = "1080P"
 ALLOWED_FORMATS = ("1080P", "REEL")
+COPY_BUFFER_BYTES = 16 * 1024 * 1024
 
 RESET = "\033[0m"
 BOLD = "\033[1m"
@@ -32,6 +33,8 @@ RED = "\033[91m"
 BLUE = "\033[94m"
 MAGENTA = "\033[95m"
 
+_GPU_ENCODER_CACHE: dict[tuple[str, str], dict] = {}
+
 
 def enable_ansi_console() -> None:
     if os.name == "nt":
@@ -42,7 +45,7 @@ def enable_ansi_console() -> None:
             if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
                 kernel32.SetConsoleMode(handle, mode.value | 0x0004)
         except Exception:
-            os.system("")
+            pass
 
 
 def disable_windows_quick_edit() -> None:
@@ -62,7 +65,18 @@ def disable_windows_quick_edit() -> None:
 
 
 def clear_console() -> None:
-    os.system("cls" if os.name == "nt" else "clear")
+    sys.stdout.write("\033[2J\033[H")
+    sys.stdout.flush()
+
+
+def copy_file_buffered(src: Path, dst: Path, buffer_size: int = COPY_BUFFER_BYTES) -> None:
+    """Copia un file usando un buffer maggiorato preservando i metadati quando possibile."""
+    with open(src, "rb") as f_src, open(dst, "wb") as f_dst:
+        shutil.copyfileobj(f_src, f_dst, length=buffer_size)
+    try:
+        shutil.copystat(src, dst)
+    except OSError:
+        pass
 
 
 def detect_ram_gb() -> tuple[float, float]:
@@ -98,15 +112,18 @@ def detect_ram_gb() -> tuple[float, float]:
 
     meminfo_path = Path("/proc/meminfo")
     if meminfo_path.is_file():
-        total_kb = 0
-        avail_kb = 0
-        for line in meminfo_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.startswith("MemTotal:"):
-                total_kb = int(line.split()[1])
-            elif line.startswith("MemAvailable:"):
-                avail_kb = int(line.split()[1])
-        if total_kb > 0:
-            return round(total_kb / (1024 ** 2), 1), round((avail_kb or total_kb // 2) / (1024 ** 2), 1)
+        try:
+            total_kb = 0
+            avail_kb = 0
+            for line in meminfo_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+            if total_kb > 0:
+                return round(total_kb / (1024 ** 2), 1), round((avail_kb or total_kb // 2) / (1024 ** 2), 1)
+        except Exception:
+            pass
 
     return 8.0, 4.0
 
@@ -165,8 +182,21 @@ def _parse_device_token(tok: str, cuda_count: int) -> str | None:
     return None
 
 
-def detect_gpu_and_encoder(requested_device: str = "auto", logger: logging.Logger | None = None) -> dict:
+def detect_gpu_and_encoder(
+    requested_device: str = "auto",
+    logger: logging.Logger | None = None,
+    use_cache: bool = True,
+) -> dict:
     req = (requested_device or "auto").strip().lower()
+    ffmpeg_bin = shutil.which("ffmpeg")
+    cache_key = (req, ffmpeg_bin or "")
+
+    if use_cache and cache_key in _GPU_ENCODER_CACHE:
+        cached = dict(_GPU_ENCODER_CACHE[cache_key])
+        cached["devices_detail"] = [dict(d) for d in cached.get("devices_detail", [])]
+        cached["yolo_devices"] = list(cached.get("yolo_devices", []))
+        return cached
+
     cuda_available = False
     cuda_count = 0
     devices_detail: list[dict] = []
@@ -202,10 +232,10 @@ def detect_gpu_and_encoder(requested_device: str = "auto", logger: logging.Logge
     ff_hw_mode = "cpu"
     use_gpu = any(d.startswith("cuda") for d in selected_devices)
 
-    if (use_gpu or req == "auto") and shutil.which("ffmpeg") is not None:
+    if (use_gpu or req == "auto") and ffmpeg_bin is not None:
         try:
             enc_out = subprocess.run(
-                ["ffmpeg", "-hide_banner", "-encoders"],
+                [ffmpeg_bin, "-hide_banner", "-encoders"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -219,7 +249,7 @@ def detect_gpu_and_encoder(requested_device: str = "auto", logger: logging.Logge
 
             for codec, mode in candidates:
                 test_cmd = [
-                    "ffmpeg",
+                    ffmpeg_bin,
                     "-hide_banner",
                     "-loglevel",
                     "error",
@@ -251,6 +281,12 @@ def detect_gpu_and_encoder(requested_device: str = "auto", logger: logging.Logge
         "ff_encoder": ff_encoder,
         "ff_hw_mode": ff_hw_mode,
     }
+    if use_cache:
+        _GPU_ENCODER_CACHE[cache_key] = {
+            **info,
+            "devices_detail": [dict(d) for d in devices_detail],
+            "yolo_devices": list(selected_devices),
+        }
     if logger:
         logger.info(
             f"[BAHS-CORE][GPU] req='{requested_device}' | cuda_count={cuda_count} | "
@@ -381,6 +417,7 @@ def find_stage_candidates(
     fmt_norm = normalize_format(fmt_slug)
     t_clean = re.sub(r"_(?:1080P|REEL)$", "", sanitize_slug(tipo_slug), flags=re.IGNORECASE).strip("_") or sanitize_slug(tipo_slug)
     prefix = f"{t_clean}_{fmt_norm}_with_"
+    prefix_low = prefix.lower()
 
     suffix_parts: list[str] = []
     if music is True:
@@ -389,34 +426,29 @@ def find_stage_candidates(
         suffix_parts.append("text")
     if logo:
         suffix_parts.append("logo")
-    expected_tail = ("_" + "_".join(suffix_parts) if suffix_parts else "") + ".mp4"
+    expected_tail = (("_" + "_".join(suffix_parts) if suffix_parts else "") + ".mp4").lower()
 
-    matches: list[Path] = []
+    matches: list[tuple[Path, float, bool]] = []
     seen: set[Path] = set()
 
     for folder in dirs_to_search:
         if not folder.is_dir():
             continue
-        entries = sorted(
-            [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".mp4"],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for p in entries:
+        for p in folder.iterdir():
             name_low = p.name.lower()
+            if not name_low.endswith(".mp4"):
+                continue
             if _has_duplicated_stage_tokens(name_low):
                 continue
-            if not name_low.startswith(prefix.lower()):
+            if not name_low.startswith(prefix_low):
                 continue
             if music is None:
-                if not name_low.endswith(".mp4"):
-                    continue
                 if not text and "_text" in name_low:
                     continue
                 if not logo and "_logo" in name_low:
                     continue
             else:
-                if not name_low.endswith(expected_tail.lower()):
+                if not name_low.endswith(expected_tail):
                     continue
                 if music is False and "_music" in name_low:
                     continue
@@ -425,17 +457,24 @@ def find_stage_candidates(
                 if not logo and "_logo" in name_low:
                     continue
 
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if not p.is_file():
+                continue
+
             resolved = p.resolve()
             if resolved not in seen:
-                matches.append(p)
                 seen.add(resolved)
+                matches.append((p, st.st_mtime, "_music" in name_low))
 
     if music is None:
-        matches.sort(
-            key=lambda p: ("_music" in p.name.lower(), p.stat().st_mtime),
-            reverse=True,
-        )
-    return matches
+        matches.sort(key=lambda item: (item[2], item[1]), reverse=True)
+    else:
+        matches.sort(key=lambda item: item[1], reverse=True)
+
+    return [item[0] for item in matches]
 
 
 def build_reel_clip_name(clip_path: Path, tipo_slug: str) -> str:
@@ -552,7 +591,7 @@ def sync_generic_timestamps(
             logger.info(f"[BAHS-CORE] Mantenuto file timestamp generico esistente '{dst_txt}'.")
         return dst_txt
     if src_txt.is_file() and src_txt.stat().st_size > 0:
-        shutil.copy2(src_txt, dst_txt)
+        copy_file_buffered(src_txt, dst_txt)
         if logger:
             logger.info(f"[BAHS-CORE] Sincronizzato '{src_txt}' -> '{dst_txt}'.")
     return dst_txt
