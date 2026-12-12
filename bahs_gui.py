@@ -1147,18 +1147,10 @@ class BahsGuiApp(BaseWindow):
         img = Image.new("RGBA", (canvas_sz, canvas_sz), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
 
-        pad = max(8, canvas_sz // 14)
+        pad = max(8, canvas_sz // 16)
         cx = cy = canvas_sz / 2.0
         r = (canvas_sz - 2 * pad) / 2.0
-        line_w = max(6, canvas_sz // 22)
-
-        for step in range(4, 0, -1):
-            expand = step * (canvas_sz * 0.016)
-            alpha_glow = int(18 * (5 - step))
-            draw.ellipse(
-                [pad - expand, pad - expand, canvas_sz - pad + expand, canvas_sz - pad + expand],
-                fill=(249, 115, 22, alpha_glow),
-            )
+        line_w = max(6, canvas_sz // 24)
 
         draw.ellipse(
             [pad, pad, canvas_sz - pad, canvas_sz - pad],
@@ -1166,10 +1158,10 @@ class BahsGuiApp(BaseWindow):
         )
 
         layers = [
-            (0.95, -0.04, -0.04, (249, 115, 22, 255)),
-            (0.80, -0.10, -0.10, (251, 146, 60, 255)),
-            (0.54, -0.18, -0.18, (253, 186, 116, 180)),
-            (0.26, -0.26, -0.26, (255, 237, 213, 140)),
+            (0.96, -0.03, -0.03, (249, 115, 22, 255)),
+            (0.76, -0.09, -0.09, (251, 146, 60, 235)),
+            (0.46, -0.17, -0.17, (253, 186, 116, 150)),
+            (0.20, -0.24, -0.24, (255, 237, 213, 115)),
         ]
         for rad_ratio, dx_ratio, dy_ratio, col in layers:
             lr = r * rad_ratio
@@ -1179,16 +1171,16 @@ class BahsGuiApp(BaseWindow):
 
         seam_layer = Image.new("RGBA", (canvas_sz, canvas_sz), (0, 0, 0, 0))
         seam_draw = ImageDraw.Draw(seam_layer)
-        seam_col = (55, 18, 6, 245)
+        seam_col = (48, 15, 5, 255)
 
         seam_draw.line([(pad + 2, cy), (canvas_sz - pad - 2, cy)], fill=seam_col, width=line_w)
         seam_draw.line([(cx, pad + 2), (cx, canvas_sz - pad - 2)], fill=seam_col, width=line_w)
 
         left_pts = []
         right_pts = []
-        for step in range(-28, 29):
-            t = step / 28.0
-            y = cy + t * (r * 0.94)
+        for step in range(-36, 37):
+            t = step / 36.0
+            y = cy + t * (r * 0.96)
             curve_dx = math.cos(t * math.pi / 2.0) * (r * 0.56)
             left_pts.append((cx - curve_dx, y))
             right_pts.append((cx + curve_dx, y))
@@ -1203,8 +1195,8 @@ class BahsGuiApp(BaseWindow):
 
         draw.ellipse(
             [pad, pad, canvas_sz - pad, canvas_sz - pad],
-            outline=(67, 20, 7, 255),
-            width=max(5, line_w - 1),
+            outline=(58, 18, 6, 255),
+            width=max(5, line_w),
         )
 
         return img.resize((size, size), Image.Resampling.LANCZOS)
@@ -1326,29 +1318,26 @@ class BahsGuiApp(BaseWindow):
         return "#cbd5e1"
 
     def _build_header_banner(self, parent: ttk.Frame) -> None:
-        banner_bg = "#131722" if HAS_TTKB else "#1e293b"
-        border_col = self._get_box_border_color()
+        banner_bg = self._get_panel_bg(parent)
         accent_orange = "#f97316"
         accent_amber = "#fb923c"
-        title_fg = "#f8fafc"
-        sub_fg = "#94a3b8"
+        title_fg = "#f8fafc" if HAS_TTKB else "#0f172a"
+        sub_fg = "#94a3b8" if HAS_TTKB else "#475569"
 
         banner = tk.Frame(
             parent,
             bg=banner_bg,
-            highlightbackground=border_col,
-            highlightcolor=border_col,
-            highlightthickness=1,
+            highlightthickness=0,
             bd=0,
         )
         banner.pack(fill=X, pady=(0, 8))
 
-        inner = tk.Frame(banner, bg=banner_bg, padx=14, pady=9)
+        inner = tk.Frame(banner, bg=banner_bg, padx=6, pady=6)
         inner.pack(fill=X)
 
         if HAS_PIL:
             try:
-                ball_pil = self._build_basketball_pil_image(54)
+                ball_pil = self._build_basketball_pil_image(56)
                 bg_canvas = Image.new("RGBA", ball_pil.size, _hex_to_rgb(banner_bg) + (255,))
                 comp = Image.alpha_composite(bg_canvas, ball_pil)
                 self._header_ball_img = ImageTk.PhotoImage(comp)
@@ -2937,88 +2926,79 @@ class BahsGuiApp(BaseWindow):
             "Testo + Logo",
             "Durata banner, dimensioni font separate (1080P / REEL) e animazioni",
         )
-        overlay_ctrls_top = ttk.Frame(overlay_box)
-        overlay_ctrls_top.pack(fill=X, padx=(38, 0))
-        ttk.Label(overlay_ctrls_top, text="Durata (s):").pack(side=LEFT)
-        ttk.Entry(overlay_ctrls_top, textvariable=self.duration_var, width=6).pack(side=LEFT, padx=(4, 10))
-        ttk.Label(overlay_ctrls_top, text="Titolo:").pack(side=LEFT)
-        ttk.Combobox(
-            overlay_ctrls_top,
-            textvariable=self.title_effect_var,
-            values=list(TEXT_EFFECT_LABELS.keys()),
-            state="readonly",
-            width=26,
-        ).pack(side=LEFT, padx=(4, 0), fill=X, expand=True)
 
-        overlay_ctrls_sub = ttk.Frame(overlay_box)
-        overlay_ctrls_sub.pack(fill=X, padx=(38, 0), pady=(5, 0))
-        ttk.Label(overlay_ctrls_sub, text="Sottotitolo:").pack(side=LEFT)
-        ttk.Combobox(
-            overlay_ctrls_sub,
-            textvariable=self.subtitle_effect_var,
-            values=list(TEXT_EFFECT_LABELS.keys()),
-            state="readonly",
-            width=36,
-        ).pack(side=LEFT, padx=(4, 0), fill=X, expand=True)
+        overlay_body = ttk.Frame(overlay_box)
+        overlay_body.pack(fill=X, padx=(38, 0))
+        overlay_body.columnconfigure(1, weight=1)
 
-        overlay_ctrls_sum = ttk.Frame(overlay_box)
-        overlay_ctrls_sum.pack(fill=X, padx=(38, 0), pady=(5, 0))
-        ttk.Label(overlay_ctrls_sum, text="Sommario:").pack(side=LEFT)
-        ttk.Combobox(
-            overlay_ctrls_sum,
-            textvariable=self.summary_effect_var,
-            values=list(TEXT_EFFECT_LABELS.keys()),
-            state="readonly",
-            width=36,
-        ).pack(side=LEFT, padx=(4, 0), fill=X, expand=True)
+        ttk.Label(overlay_body, text="Durata (s):").grid(row=0, column=0, sticky=W, pady=(0, 4))
+        dur_row = ttk.Frame(overlay_body)
+        dur_row.grid(row=0, column=1, sticky=EW, pady=(0, 4))
+        ttk.Entry(dur_row, textvariable=self.duration_var, width=8).pack(side=LEFT)
 
-        overlay_ctrls_fhd = ttk.Frame(overlay_box)
-        overlay_ctrls_fhd.pack(fill=X, padx=(38, 0), pady=(5, 0))
-        ttk.Label(overlay_ctrls_fhd, text="1080P Tit:").pack(side=LEFT)
+        eff_specs = [
+            ("Titolo:", self.title_effect_var),
+            ("Sottotitolo:", self.subtitle_effect_var),
+            ("Sommario:", self.summary_effect_var),
+        ]
+        for idx_eff, (lbl_txt, var_obj) in enumerate(eff_specs, start=1):
+            ttk.Label(overlay_body, text=lbl_txt).grid(row=idx_eff, column=0, sticky=W, pady=(0, 4))
+            ttk.Combobox(
+                overlay_body,
+                textvariable=var_obj,
+                values=list(TEXT_EFFECT_LABELS.keys()),
+                state="readonly",
+            ).grid(row=idx_eff, column=1, sticky=EW, pady=(0, 4))
+
+        fs_grid = ttk.Frame(overlay_body)
+        fs_grid.grid(row=4, column=0, columnspan=2, sticky=EW, pady=(2, 0))
+        for col_i in (1, 2, 3):
+            fs_grid.columnconfigure(col_i, weight=1, uniform="fs_col")
+
+        ttk.Label(fs_grid, text="Formato", font=("Segoe UI", 8, "bold")).grid(row=0, column=0, sticky=W, padx=(0, 6))
+        ttk.Label(fs_grid, text="Titolo", font=("Segoe UI", 8, "bold")).grid(row=0, column=1, sticky=W, padx=3)
+        ttk.Label(fs_grid, text="Sottotitolo", font=("Segoe UI", 8, "bold")).grid(row=0, column=2, sticky=W, padx=3)
+        ttk.Label(fs_grid, text="Sommario", font=("Segoe UI", 8, "bold")).grid(row=0, column=3, sticky=W, padx=3)
+
+        ttk.Label(fs_grid, text="1080P:").grid(row=1, column=0, sticky=W, padx=(0, 6), pady=(2, 0))
         ttk.Combobox(
-            overlay_ctrls_fhd,
+            fs_grid,
             textvariable=self.fhd_title_fontsize_var,
             values=FONT_SIZE_CHOICES,
-            width=5,
-        ).pack(side=LEFT, padx=(3, 6))
-        ttk.Label(overlay_ctrls_fhd, text="Sott:").pack(side=LEFT)
+            width=6,
+        ).grid(row=1, column=1, sticky=EW, padx=3, pady=(2, 0))
         ttk.Combobox(
-            overlay_ctrls_fhd,
+            fs_grid,
             textvariable=self.fhd_subtitle_fontsize_var,
             values=FONT_SIZE_CHOICES,
-            width=5,
-        ).pack(side=LEFT, padx=(3, 6))
-        ttk.Label(overlay_ctrls_fhd, text="Somm:").pack(side=LEFT)
+            width=6,
+        ).grid(row=1, column=2, sticky=EW, padx=3, pady=(2, 0))
         ttk.Combobox(
-            overlay_ctrls_fhd,
+            fs_grid,
             textvariable=self.fhd_summary_fontsize_var,
             values=FONT_SIZE_CHOICES,
-            width=5,
-        ).pack(side=LEFT, padx=(3, 0))
+            width=6,
+        ).grid(row=1, column=3, sticky=EW, padx=3, pady=(2, 0))
 
-        overlay_ctrls_reel = ttk.Frame(overlay_box)
-        overlay_ctrls_reel.pack(fill=X, padx=(38, 0), pady=(4, 0))
-        ttk.Label(overlay_ctrls_reel, text="REEL Tit:").pack(side=LEFT)
+        ttk.Label(fs_grid, text="REEL:").grid(row=2, column=0, sticky=W, padx=(0, 6), pady=(3, 0))
         ttk.Combobox(
-            overlay_ctrls_reel,
+            fs_grid,
             textvariable=self.reel_title_fontsize_var,
             values=FONT_SIZE_CHOICES,
-            width=5,
-        ).pack(side=LEFT, padx=(3, 6))
-        ttk.Label(overlay_ctrls_reel, text="Sott:").pack(side=LEFT)
+            width=6,
+        ).grid(row=2, column=1, sticky=EW, padx=3, pady=(3, 0))
         ttk.Combobox(
-            overlay_ctrls_reel,
+            fs_grid,
             textvariable=self.reel_subtitle_fontsize_var,
             values=FONT_SIZE_CHOICES,
-            width=5,
-        ).pack(side=LEFT, padx=(3, 6))
-        ttk.Label(overlay_ctrls_reel, text="Somm:").pack(side=LEFT)
+            width=6,
+        ).grid(row=2, column=2, sticky=EW, padx=3, pady=(3, 0))
         ttk.Combobox(
-            overlay_ctrls_reel,
+            fs_grid,
             textvariable=self.reel_summary_fontsize_var,
             values=FONT_SIZE_CHOICES,
-            width=5,
-        ).pack(side=LEFT, padx=(3, 0))
+            width=6,
+        ).grid(row=2, column=3, sticky=EW, padx=3, pady=(3, 0))
 
         self._add_param_guide(overlay_box, [
             ("Font 1080P / REEL", "Auto = default formato (1080P: 80/64/44, REEL: 80/54/38)", "Auto, 12-240"),
