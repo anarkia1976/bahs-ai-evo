@@ -23,9 +23,10 @@ except ImportError:
     HAS_TTKB = False
 
 try:
-    from PIL import Image, ImageDraw, ImageFont, ImageTk
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageTk
     HAS_PIL = True
 except ImportError:
+    ImageEnhance = None
     ImageFont = None
     HAS_PIL = False
 
@@ -1142,26 +1143,38 @@ class BahsGuiApp(BaseWindow):
         self._save_settings()
 
     def _build_basketball_pil_image(self, size: int = 64):
-        scale = 4
+        scale = 6
         canvas_sz = size * scale
         img = Image.new("RGBA", (canvas_sz, canvas_sz), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
 
-        pad = max(8, canvas_sz // 16)
+        pad = max(12, int(canvas_sz * 0.085))
         cx = cy = canvas_sz / 2.0
         r = (canvas_sz - 2 * pad) / 2.0
-        line_w = max(6, canvas_sz // 24)
+        line_w = max(8, int(canvas_sz * 0.044))
 
+        # Alone splendente attorno al pallone
+        for step in range(6, 0, -1):
+            expand = step * (canvas_sz * 0.012)
+            glow_alpha = int(14 * (7 - step))
+            draw.ellipse(
+                [pad - expand, pad - expand, canvas_sz - pad + expand, canvas_sz - pad + expand],
+                fill=(251, 146, 60, glow_alpha),
+            )
+
+        # Sfera base arancio intenso
         draw.ellipse(
             [pad, pad, canvas_sz - pad, canvas_sz - pad],
             fill=(234, 88, 12, 255),
         )
 
+        # Sfumatura sferica brillante e riflesso lucido
         layers = [
-            (0.96, -0.03, -0.03, (249, 115, 22, 255)),
-            (0.76, -0.09, -0.09, (251, 146, 60, 235)),
-            (0.46, -0.17, -0.17, (253, 186, 116, 150)),
-            (0.20, -0.24, -0.24, (255, 237, 213, 115)),
+            (0.95, -0.04, -0.04, (249, 115, 22, 255)),
+            (0.80, -0.10, -0.10, (251, 146, 60, 255)),
+            (0.56, -0.18, -0.18, (253, 186, 116, 210)),
+            (0.32, -0.24, -0.24, (254, 215, 170, 195)),
+            (0.14, -0.29, -0.29, (255, 251, 235, 220)),
         ]
         for rad_ratio, dx_ratio, dy_ratio, col in layers:
             lr = r * rad_ratio
@@ -1169,17 +1182,18 @@ class BahsGuiApp(BaseWindow):
             lcy = cy + r * dy_ratio
             draw.ellipse([lcx - lr, lcy - lr, lcx + lr, lcy + lr], fill=col)
 
+        # Cuciture scure nette ritagliate dentro la sfera
         seam_layer = Image.new("RGBA", (canvas_sz, canvas_sz), (0, 0, 0, 0))
         seam_draw = ImageDraw.Draw(seam_layer)
-        seam_col = (48, 15, 5, 255)
+        seam_col = (38, 11, 3, 255)
 
         seam_draw.line([(pad + 2, cy), (canvas_sz - pad - 2, cy)], fill=seam_col, width=line_w)
         seam_draw.line([(cx, pad + 2), (cx, canvas_sz - pad - 2)], fill=seam_col, width=line_w)
 
         left_pts = []
         right_pts = []
-        for step in range(-36, 37):
-            t = step / 36.0
+        for step in range(-48, 49):
+            t = step / 48.0
             y = cy + t * (r * 0.96)
             curve_dx = math.cos(t * math.pi / 2.0) * (r * 0.56)
             left_pts.append((cx - curve_dx, y))
@@ -1193,13 +1207,25 @@ class BahsGuiApp(BaseWindow):
         mask_draw.ellipse([pad + 2, pad + 2, canvas_sz - pad - 2, canvas_sz - pad - 2], fill=255)
         img.paste(seam_layer, (0, 0), mask)
 
+        # Anello interno chiaro per effetto rim-light
+        rim_inset = pad + max(3, line_w // 2)
         draw.ellipse(
-            [pad, pad, canvas_sz - pad, canvas_sz - pad],
-            outline=(58, 18, 6, 255),
-            width=max(5, line_w),
+            [rim_inset, rim_inset, canvas_sz - rim_inset, canvas_sz - rim_inset],
+            outline=(254, 215, 170, 145),
+            width=max(4, line_w // 2),
         )
 
-        return img.resize((size, size), Image.Resampling.LANCZOS)
+        # Contorno esterno definito
+        draw.ellipse(
+            [pad, pad, canvas_sz - pad, canvas_sz - pad],
+            outline=(48, 14, 4, 255),
+            width=max(6, line_w),
+        )
+
+        out_img = img.resize((size, size), Image.Resampling.LANCZOS)
+        if ImageEnhance is not None:
+            out_img = ImageEnhance.Sharpness(out_img).enhance(1.35)
+        return out_img
 
     def _set_basketball_window_icon(self) -> None:
         if not HAS_PIL:
@@ -1337,7 +1363,7 @@ class BahsGuiApp(BaseWindow):
 
         if HAS_PIL:
             try:
-                ball_pil = self._build_basketball_pil_image(56)
+                ball_pil = self._build_basketball_pil_image(62)
                 bg_canvas = Image.new("RGBA", ball_pil.size, _hex_to_rgb(banner_bg) + (255,))
                 comp = Image.alpha_composite(bg_canvas, ball_pil)
                 self._header_ball_img = ImageTk.PhotoImage(comp)
@@ -2042,7 +2068,7 @@ class BahsGuiApp(BaseWindow):
             if logo_file and logo_file.is_file():
                 try:
                     self._asset_tab_logo_img = self._load_scaled_photo(
-                        logo_file, max_w=110, max_h=54, bg_hex=bg_hex
+                        logo_file, max_w=135, max_h=68, bg_hex=bg_hex
                     )
                     if self._asset_tab_logo_img is not None:
                         self.asset_logo_preview_lbl.configure(
@@ -2291,13 +2317,13 @@ class BahsGuiApp(BaseWindow):
             return
         root = Path(self.base_dir_var.get().strip() or ".").resolve()
         logo_path = self._find_extra_logo(root)
-        max_w, max_h = 150, 82
+        max_w, max_h = 230, 115
         bg_hex = self._get_panel_bg(self.logo_preview_lbl.master)
         self.logo_preview_lbl.configure(bg=bg_hex)
 
         if not logo_path:
             self._extra_logo_img = None
-            self.logo_preview_lbl.configure(image="", text="No logo.png", width=15, height=4)
+            self.logo_preview_lbl.configure(image="", text="No logo.png", width=22, height=5)
             return
 
         try:
@@ -2312,10 +2338,10 @@ class BahsGuiApp(BaseWindow):
                 )
             else:
                 self._extra_logo_img = None
-                self.logo_preview_lbl.configure(image="", text="Logo err", width=15, height=4)
+                self.logo_preview_lbl.configure(image="", text="Logo err", width=22, height=5)
         except Exception:
             self._extra_logo_img = None
-            self.logo_preview_lbl.configure(image="", text="Logo err", width=15, height=4)
+            self.logo_preview_lbl.configure(image="", text="Logo err", width=22, height=5)
 
     def _build_scrollable_container(self, parent: ttk.Frame) -> ttk.Frame:
         panel_bg = self._get_panel_bg(parent)
@@ -2430,7 +2456,7 @@ class BahsGuiApp(BaseWindow):
         top_grid.columnconfigure(0, weight=1)
 
         left_info = ttk.Frame(top_grid)
-        left_info.grid(row=0, column=0, sticky=EW, padx=(0, 12))
+        left_info.grid(row=0, column=0, sticky=EW, padx=(0, 14))
 
         row_dir = ttk.Frame(left_info)
         row_dir.pack(fill=X)
@@ -2506,7 +2532,7 @@ class BahsGuiApp(BaseWindow):
             bd=0,
             highlightthickness=0,
         )
-        self.logo_preview_lbl.grid(row=0, column=1, sticky=NS)
+        self.logo_preview_lbl.grid(row=0, column=1, sticky=NS, padx=(4, 2))
 
         notebook = ttk.Notebook(main_pad)
         notebook.pack(fill=BOTH, expand=True, pady=(0, 8))
