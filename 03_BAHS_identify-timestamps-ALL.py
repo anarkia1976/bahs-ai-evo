@@ -68,21 +68,19 @@ def draw_overlay(
     paused: bool,
     recorded_times: list[str],
     flash_active: bool,
-    session_label: str,
 ):
     h, w, _ = frame.shape
-    put_contrasted_text(frame, f"Sessione: {session_label}", (20, 45), 0.9, (0, 255, 255), 2)
 
     time_str = seconds_to_time_str(current_sec)
     status_text = "PAUSA (Premi P per riprendere)" if paused else f"IN RIPRODUZIONE ({speed:g}x)"
     status_color = (0, 165, 255) if paused else (0, 255, 0)
 
-    put_contrasted_text(frame, f"Tempo: {time_str}", (20, 90), 0.9, (255, 255, 255), 2)
-    put_contrasted_text(frame, status_text, (20, 135), 0.7, status_color, 2)
-    put_contrasted_text(frame, f"Canestri registrati: {len(recorded_times)}", (20, 185), 0.7, (0, 255, 255), 2)
+    put_contrasted_text(frame, f"Tempo: {time_str}", (20, 45), 0.9, (255, 255, 255), 2)
+    put_contrasted_text(frame, status_text, (20, 90), 0.7, status_color, 2)
+    put_contrasted_text(frame, f"Canestri registrati: {len(recorded_times)}", (20, 135), 0.7, (0, 255, 255), 2)
 
     start_idx = max(0, len(recorded_times) - 6)
-    y_offset = 225
+    y_offset = 175
     for i, t in enumerate(recorded_times[start_idx:], start=start_idx + 1):
         put_contrasted_text(frame, f"[{i}] Canestro: {t}", (20, y_offset), 0.65, (255, 255, 0), 2)
         y_offset += 35
@@ -165,7 +163,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=f"{SCRIPT_NAME} - Identificazione interattiva timestamp canestri")
     parser.add_argument("--base-dir", default=".")
     parser.add_argument("--tipo", default="HIGHLIGHTS")
-    parser.add_argument("--sottotitolo", default="CAMPIONATO - TEAM vs TEAM")
     parser.add_argument("--formato", default="1080P")
     parser.add_argument("--speed", type=float, default=DEFAULT_SPEED, help="Velocità riproduzione (es. 1.0, 2.0, 4.0)")
     parser.add_argument("--auto", action="store_true")
@@ -179,12 +176,12 @@ def main() -> None:
     tipo_slug = sanitize_slug(args.tipo)
     fmt_slug = normalize_format(args.formato)
 
-    session_label = f"{tipo_slug}_{fmt_slug}_{sanitize_slug(args.sottotitolo)}"
+    session_label = f"{tipo_slug}_{fmt_slug}"
     speed = float(args.speed) if float(args.speed) in ALLOWED_CHOICES else DEFAULT_SPEED
 
     logger.info(
         f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | "
-        f"sottotitolo='{args.sottotitolo}' | formato='{fmt_slug}' | session='{session_label}' | "
+        f"formato='{fmt_slug}' | session='{session_label}' | "
         f"speed={speed:g} | auto={args.auto} | risorse={res}"
     )
 
@@ -273,7 +270,6 @@ def main() -> None:
         paused,
         recorded_times,
         False,
-        session_label,
     )
     rendered_frame: object | None = display_frame
     needs_redraw = True
@@ -351,7 +347,6 @@ def main() -> None:
                         paused,
                         recorded_times,
                         flash_active,
-                        session_label,
                     )
                     needs_redraw = False
 
@@ -443,7 +438,7 @@ def main() -> None:
             cv2.destroyAllWindows()
 
     if recorded_times:
-        content = f"# Sessione: {session_label} | Script: {SCRIPT_NAME}\n" + "\n".join(recorded_times) + "\n"
+        content = f"# Tipo: {tipo_slug} | Formato: {fmt_slug} | Script: {SCRIPT_NAME}\n" + "\n".join(recorded_times) + "\n"
         _save_timestamps_atomic(txt_path, dirs["tmp"], content, logger)
         logger.info(f"[{SCRIPT_NAME}] Salvati {len(recorded_times)} timestamp in '{txt_path}': {recorded_times}")
         sync_generic_timestamps(txt_path, dirs["out"], logger, overwrite_generic=overwrite_mode)

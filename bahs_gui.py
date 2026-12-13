@@ -30,13 +30,6 @@ except ImportError:
     ImageFont = None
     HAS_PIL = False
 
-try:
-    from tkinter_icons import MaterialIcon
-    HAS_TK_ICONS = True
-except ImportError:
-    MaterialIcon = None
-    HAS_TK_ICONS = False
-
 from bahs_core import (
     DEFAULT_FORMAT,
     DEFAULT_SUB_TEXT,
@@ -1331,17 +1324,6 @@ class BahsGuiApp(BaseWindow):
         except Exception:
             pass
         return "#f0f0f0"
-
-    def _get_box_border_color(self) -> str:
-        if HAS_TTKB:
-            try:
-                border_col = self.style.colors.get("border")
-                if border_col:
-                    return border_col
-            except Exception:
-                pass
-            return "#3e444a"
-        return "#cbd5e1"
 
     def _build_header_banner(self, parent: ttk.Frame) -> None:
         banner_bg = self._get_panel_bg(parent)

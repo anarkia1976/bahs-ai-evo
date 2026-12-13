@@ -35,7 +35,6 @@ MAGENTA = "\033[95m"
 
 _GPU_ENCODER_CACHE: dict[tuple[str, str], dict] = {}
 
-
 def enable_ansi_console() -> None:
     if os.name == "nt":
         try:
