@@ -65,7 +65,7 @@ YOLO_MODEL_CHOICES = [
     "yolo26l.pt",
     "yolo26x.pt",
 ]
-DEFAULT_YOLO_MODEL = "yolo26x.pt"
+DEFAULT_YOLO_MODEL = "yolo26n.pt"
 
 
 def _sanitize_yolo_model_choice(raw_val: object) -> str:
@@ -546,10 +546,10 @@ class BahsGuiApp(BaseWindow):
         self.after_var = tk.StringVar(value="3.0")
         self.model_var = tk.StringVar(value=DEFAULT_YOLO_MODEL)
         self.device_var = tk.StringVar(value="auto")
-        self.conf_var = tk.StringVar(value="0.22")
+        self.conf_var = tk.StringVar(value="0.18")
         self.alpha_var = tk.StringVar(value="0.04")
-        self.gap_var = tk.StringVar(value="60")
-        self.imgsz_var = tk.StringVar(value="1280")
+        self.gap_var = tk.StringVar(value="90")
+        self.imgsz_var = tk.StringVar(value="640")
         self.verbose_logs_var = tk.BooleanVar(value=False)
         self.transition_var = tk.StringVar(value="fade")
         self.flash_var = tk.BooleanVar(value=False)
