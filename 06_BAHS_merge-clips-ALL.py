@@ -87,6 +87,7 @@ WIKI_XFADE_TRANSITIONS: tuple[str, ...] = (
 )
 
 SUPPORTED_TRANSITIONS: tuple[str, ...] = WIKI_XFADE_TRANSITIONS + (
+    "zoomin",
     "cycle_mix",
     "basket_flash",
 )
@@ -346,7 +347,7 @@ def main() -> None:
     parser.add_argument("--tipo", default="HIGHLIGHTS")
     parser.add_argument("--sottotitolo", default="CAMPIONATO - TEAM vs TEAM")
     parser.add_argument("--formato", default="1080P")
-    parser.add_argument("--transition", default="fade", choices=SUPPORTED_TRANSITIONS)
+    parser.add_argument("--transition", type=str.lower, default="fade", choices=SUPPORTED_TRANSITIONS)
     parser.add_argument("--flash", action="store_true", help="Aggiunge flash bianco rapido sul punto di transizione")
     parser.add_argument("--no-fade", action="store_true")
     parser.add_argument("--auto", action="store_true")
