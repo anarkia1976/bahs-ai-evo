@@ -261,13 +261,114 @@ def attendi_brani_in_cartella_music(music_dir: Path, logger: logging.Logger) -> 
             logger.warning(f"[{SCRIPT_NAME}] Nessun file audio valido trovato in 'MUSIC/' ({', '.join(AUDIO_EXTS)}).")
             avvisato_log = True
 
-        print(f"\n{RED}{BOLD}[X] [{SCRIPT_NAME}] Nessun brano trovato nella cartella 'MUSIC/' ({', '.join(AUDIO_EXTS)}).{RESET}", file=sys.stderr)
+        print(
+            f"\n{RED}{BOLD}[X] [{SCRIPT_NAME}] Nessun brano trovato nella cartella 'MUSIC/' ({', '.join(AUDIO_EXTS)}).{RESET}",
+            file=sys.stderr,
+        )
         print(f"{YELLOW}[!] Inserisci almeno un file audio nella cartella 'MUSIC/' prima di proseguire.{RESET}")
         sc = input("\nPremi [INVIO] per ricontrollare 'MUSIC/' (oppure '0' per uscire): ").strip().lower()
         if sc in ("0", "q", "quit", "exit"):
             print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
             logger.info(f"[{SCRIPT_NAME}] Uscita richiesta dall'utente per mancanza brani in MUSIC/.")
             sys.exit(1)
+
+
+def _run_music_mix_ffmpeg(
+    cmd: list[str],
+    tmp_out_file: Path,
+    total_ms: int,
+    logger: logging.Logger,
+    log_file: Path,
+) -> None:
+    stderr_lines: list[str] = []
+
+    def _drain(pipe):
+        try:
+            for l in iter(pipe.readline, ""):
+                if l:
+                    stderr_lines.append(l.rstrip())
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    proc = None
+    t_err = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
+        if proc.stderr:
+            t_err.start()
+
+        last_ms = 0
+        last_pct = -1
+        inv_total_ms = (100.0 / total_ms) if total_ms > 0 else 0.0
+        _emit_progress(0)
+        with tqdm(
+            total=max(1, total_ms),
+            desc="07 | Mix Musica",
+            unit="ms",
+            unit_scale=True,
+            colour="green",
+            ncols=78,
+        ) as bar:
+            if proc.stdout:
+                for raw in iter(proc.stdout.readline, ""):
+                    line = raw.strip()
+                    cur_ms = parse_progress_ms(line)
+                    if cur_ms is not None and total_ms > 0:
+                        clamped = min(total_ms, cur_ms)
+                        if clamped > last_ms:
+                            bar.update(clamped - last_ms)
+                            last_ms = clamped
+                            pct = int(round(last_ms * inv_total_ms))
+                            if pct != last_pct:
+                                last_pct = pct
+                                _emit_progress(pct)
+                    elif line == "progress=end" and total_ms > 0 and last_ms < total_ms:
+                        bar.update(total_ms - last_ms)
+                        last_ms = total_ms
+                        if last_pct != 100:
+                            last_pct = 100
+                            _emit_progress(100)
+
+        rc = proc.wait()
+        if t_err is not None:
+            t_err.join(timeout=5.0)
+
+        if rc != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
+            err_msg = " ".join(stderr_lines[-8:]) or f"returncode={rc}"
+            print(
+                f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante il mix audio con FFmpeg (log: {log_file.name}).{RESET}",
+                file=sys.stderr,
+            )
+            logger.error(f"[{SCRIPT_NAME}] Errore FFmpeg (rc={rc}): {err_msg}")
+            sys.exit(1)
+
+        if last_pct != 100:
+            _emit_progress(100)
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        if t_err is not None and t_err.is_alive():
+            t_err.join(timeout=2.0)
 
 
 def main() -> None:
@@ -287,15 +388,17 @@ def main() -> None:
     logger, log_file = setup_step_logger(dirs["log"], SCRIPT_NAME)
     res = compute_system_resources()
 
+    explicit_input = args.input.strip()
     tipo_slug = sanitize_slug(args.tipo)
     fmt_slug = normalize_format(args.formato)
 
     logger.info(
         f"[{SCRIPT_NAME}] Avvio | base_dir='{base_dir}' | tipo='{args.tipo}' | formato='{fmt_slug}' | "
-        f"input='{args.input}' | auto={args.auto} | vol_music={MUSIC_VOLUME} | vol_orig={ORIGINAL_AUDIO_VOLUME} | risorse={res}"
+        f"input='{explicit_input}' | auto={args.auto} | vol_music={MUSIC_VOLUME} | "
+        f"vol_orig={ORIGINAL_AUDIO_VOLUME} | risorse={res}"
     )
 
-    if not args.input.strip() and args.tipo.strip().upper() in NO_MUSIC_TYPES:
+    if not explicit_input and args.tipo.strip().upper() in NO_MUSIC_TYPES:
         _emit_progress(100)
         logger.info(f"[{SCRIPT_NAME}] Tipo '{args.tipo}' in NO_MUSIC_TYPES: step musica saltato.")
         return
@@ -314,11 +417,11 @@ def main() -> None:
         tipo_slug,
         fmt_slug,
         args.auto,
-        explicit_input=args.input,
+        explicit_input=explicit_input,
     )
     if not in_video or not in_video.is_file():
-        if args.input.strip():
-            msg = f"File video specificato in --input non trovato o vuoto: '{args.input}'."
+        if explicit_input:
+            msg = f"File video specificato in --input non trovato o vuoto: '{explicit_input}'."
         else:
             msg = "Nessun video sorgente trovato in 'TMP/', 'FINAL/' o 'OUT/'."
         print(f"{RED}[X] [{SCRIPT_NAME}] {msg}{RESET}", file=sys.stderr)
@@ -385,89 +488,14 @@ def main() -> None:
     ]
     logger.info(f"[{SCRIPT_NAME}] Esecuzione FFmpeg: {cmd}")
 
-    stderr_lines: list[str] = []
-
-    def _drain(pipe):
-        try:
-            for l in iter(pipe.readline, ""):
-                if l:
-                    stderr_lines.append(l.rstrip())
-        finally:
-            try:
-                pipe.close()
-            except Exception:
-                pass
-
-    proc = None
-    t_err = None
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
-        if proc.stderr:
-            t_err.start()
-
-        last_ms = 0
-        last_pct = -1
-        inv_total_ms = (100.0 / total_ms) if total_ms > 0 else 0.0
-        _emit_progress(0)
-        with tqdm(total=max(1, total_ms), desc="07 | Mix Musica", unit="ms", unit_scale=True, colour="green", ncols=78) as bar:
-            if proc.stdout:
-                for raw in iter(proc.stdout.readline, ""):
-                    line = raw.strip()
-                    cur_ms = parse_progress_ms(line)
-                    if cur_ms is not None and total_ms > 0:
-                        clamped = min(total_ms, cur_ms)
-                        if clamped > last_ms:
-                            bar.update(clamped - last_ms)
-                            last_ms = clamped
-                            pct = int(round(last_ms * inv_total_ms))
-                            if pct != last_pct:
-                                last_pct = pct
-                                _emit_progress(pct)
-                    elif line == "progress=end" and total_ms > 0 and last_ms < total_ms:
-                        bar.update(total_ms - last_ms)
-                        last_ms = total_ms
-                        if last_pct != 100:
-                            last_pct = 100
-                            _emit_progress(100)
-
-        rc = proc.wait()
-        if t_err is not None:
-            t_err.join(timeout=5.0)
-
-        if rc != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
-            err_msg = " ".join(stderr_lines[-8:]) or f"returncode={rc}"
-            print(f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante il mix audio con FFmpeg (log: {log_file.name}).{RESET}", file=sys.stderr)
-            logger.error(f"[{SCRIPT_NAME}] Errore FFmpeg (rc={rc}): {err_msg}")
-            sys.exit(1)
-
-        if last_pct != 100:
-            _emit_progress(100)
-
+        _run_music_mix_ffmpeg(cmd, tmp_out_file, total_ms, logger, log_file)
         os.replace(tmp_out_file, out_file)
         size_mb = out_file.stat().st_size / (1024 * 1024)
-        logger.info(f"[{SCRIPT_NAME}] Completato con successo: '{out_file}' ({size_mb:.2f} MB, musica='{selected_music.name}')")
+        logger.info(
+            f"[{SCRIPT_NAME}] Completato con successo: '{out_file}' ({size_mb:.2f} MB, musica='{selected_music.name}')"
+        )
     finally:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-                proc.wait(timeout=5.0)
-            except Exception:
-                pass
-        if proc is not None and proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except Exception:
-                pass
-        if t_err is not None and t_err.is_alive():
-            t_err.join(timeout=2.0)
         cleanup_temp_paths([tmp_out_file], logger)
 
 
