@@ -11,8 +11,8 @@ from tqdm import tqdm
 
 from bahs_core import (
     RED,
-    YELLOW,
     RESET,
+    YELLOW,
     build_effect_slug,
     build_stage_name,
     check_ffmpeg_tools,
@@ -339,6 +339,220 @@ def _same_filesystem(p1: Path, p2: Path) -> bool:
         return False
 
 
+def _prompt_format(default_fmt: str, auto: bool) -> str:
+    if auto:
+        return default_fmt
+    print("Formato clip da unire:")
+    print("  1. 1080P [Default]")
+    print("  2. REEL")
+    sc_f = input("👉 Scelta [INVIO = mantieni/1080P]: ").strip().lower()
+    if sc_f in ("2", "reel"):
+        return "REEL"
+    if sc_f in ("1", "1080p"):
+        return "1080P"
+    return default_fmt
+
+
+def _normalize_clips_parallel(
+    selected_clips: list[Path],
+    step_tmp_dir: Path,
+    use_fade: bool,
+    use_flash: bool,
+    res: dict,
+    logger: logging.Logger,
+    bar: tqdm,
+    inv_steps: float,
+) -> list[dict]:
+    total_n = len(selected_clips)
+    norm_results: list[dict | None] = [None] * total_n
+    workers = min(total_n, res["norm_workers"])
+    bar_lock = threading.Lock()
+    last_pct = -1
+
+    def _worker_norm(idx: int, clip_p: Path) -> tuple[int, Path, Path, float]:
+        dst_p = step_tmp_dir / f"norm_{idx:03d}.mp4"
+        dur, has_audio = probe_media_info(clip_p)
+        ok_norm, out_dur, err_norm = normalize_clip(
+            clip_p,
+            dst_p,
+            idx == 0,
+            idx == total_n - 1,
+            dur,
+            has_audio,
+            use_fade,
+            use_flash,
+            res,
+            logger,
+        )
+        if not ok_norm:
+            raise RuntimeError(f"Errore normalizzazione clip '{clip_p.name}': {err_norm}")
+        return idx, clip_p, dst_p, out_dur
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_worker_norm, idx, clip_p): clip_p
+            for idx, clip_p in enumerate(selected_clips)
+        }
+        for fut in as_completed(futures):
+            idx, clip_p, dst_p, out_dur = fut.result()
+            norm_results[idx] = {"path": dst_p, "duration": out_dur}
+            with bar_lock:
+                bar.set_postfix_str(format_clip_label(clip_p))
+                bar.update(1)
+                pct = int(round(bar.n * inv_steps * 100.0))
+                if pct != last_pct:
+                    last_pct = pct
+                    _emit_progress(pct)
+
+    return [item for item in norm_results if item is not None]
+
+
+def _merge_without_fade(
+    norm_items: list[dict],
+    step_tmp_dir: Path,
+    tmp_out_file: Path,
+    logger: logging.Logger,
+    log_file: Path,
+) -> None:
+    concat_txt = step_tmp_dir / "concat_nofade.txt"
+    with open(concat_txt, "w", encoding="utf-8") as f:
+        for it in norm_items:
+            escaped = it["path"].resolve().as_posix().replace("'", "'\\''")
+            f.write(f"file '{escaped}'\n")
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_txt),
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(tmp_out_file),
+    ]
+    logger.info(f"[{SCRIPT_NAME}] Esecuzione FFmpeg nofade (stream copy): {cmd}")
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
+        print(
+            f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante l'unione senza fade con FFmpeg (log: {log_file.name}).{RESET}",
+            file=sys.stderr,
+        )
+        logger.error(f"[{SCRIPT_NAME}] Errore FFmpeg nofade (rc={proc.returncode}): {proc.stderr.strip()}")
+        sys.exit(1)
+
+
+def _build_xfade_step(
+    step_idx: int,
+    total_clips: int,
+    cur_dur: float,
+    nxt_dur: float,
+    transition_name: str,
+    use_flash: bool,
+    available_xfade: set[str],
+    logger: logging.Logger,
+) -> tuple[list[str], float]:
+    cycle_len = len(CYCLE_MIX_LIST)
+    if transition_name == "cycle_mix":
+        raw_tr = CYCLE_MIX_LIST[step_idx % cycle_len]
+        tr_step = resolve_xfade_transition_name(raw_tr, available_xfade, logger)
+        base_d = FADE_DURATION
+    elif transition_name == "basket_flash":
+        tr_step = resolve_xfade_transition_name("fade", available_xfade, logger)
+        base_d = 0.55
+    else:
+        tr_step = resolve_xfade_transition_name(transition_name, available_xfade, logger)
+        base_d = FADE_DURATION
+
+    fade_d = min(base_d, cur_dur * 0.45, nxt_dur * 0.45)
+    offset = max(0.0, cur_dur - fade_d)
+    v1 = "[vt0]" if step_idx == 0 else f"[v{step_idx}]"
+    v2 = f"[vt{step_idx + 1}]"
+    is_last_step = step_idx == total_clips - 2
+    vo_raw = f"[vraw{step_idx + 1}]"
+    vo = "[vout]" if is_last_step else f"[v{step_idx + 1}]"
+    a1 = f"[{step_idx}:a]" if step_idx == 0 else f"[a{step_idx}]"
+    a2 = f"[{step_idx + 1}:a]"
+    ao = f"[a{step_idx + 1}]" if step_idx < total_clips - 2 else "[aout]"
+
+    parts = [f"{v1}{v2}xfade=transition={tr_step}:duration={fade_d:.3f}:offset={offset:.3f}{vo_raw}"]
+    if use_flash and fade_d > 0.04:
+        pulse_dur = min(FLASH_DURATION, fade_d * 0.45)
+        flash_start = offset + (fade_d - pulse_dur) * 0.50
+        flash_end = flash_start + pulse_dur
+        soft_start = max(offset, flash_start - pulse_dur * 0.45)
+        soft_end = min(offset + fade_d, flash_end + pulse_dur * 0.45)
+        parts.append(
+            f"{vo_raw}"
+            f"drawbox=x=0:y=0:w=iw:h=ih:color=white@0.45:t=fill:enable='between(t,{soft_start:.3f},{soft_end:.3f})',"
+            f"drawbox=x=0:y=0:w=iw:h=ih:color=white@0.90:t=fill:enable='between(t,{flash_start:.3f},{flash_end:.3f})'"
+            f"{vo}"
+        )
+    else:
+        parts.append(f"{vo_raw}null{vo}")
+
+    parts.append(f"{a1}{a2}acrossfade=d={fade_d:.3f}{ao}")
+    return parts, offset + nxt_dur
+
+
+def _merge_with_xfade(
+    norm_items: list[dict],
+    transition_name: str,
+    use_flash: bool,
+    effect_slug: str,
+    available_xfade: set[str],
+    tmp_out_file: Path,
+    res: dict,
+    logger: logging.Logger,
+    log_file: Path,
+) -> None:
+    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
+    for item in norm_items:
+        cmd.extend(["-i", str(item["path"])])
+
+    fc_parts = [f"[{idx}:v]settb=AVTB[vt{idx}]" for idx in range(len(norm_items))]
+    cur_dur = norm_items[0]["duration"]
+    for i in range(len(norm_items) - 1):
+        step_parts, cur_dur = _build_xfade_step(
+            step_idx=i,
+            total_clips=len(norm_items),
+            cur_dur=cur_dur,
+            nxt_dur=norm_items[i + 1]["duration"],
+            transition_name=transition_name,
+            use_flash=use_flash,
+            available_xfade=available_xfade,
+            logger=logger,
+        )
+        fc_parts.extend(step_parts)
+
+    cmd.extend([
+        "-filter_complex",
+        ";".join(fc_parts),
+        "-map",
+        "[vout]",
+        "-map",
+        "[aout]",
+        *build_encode_args(res["preset"], res["threads"], faststart=True),
+        str(tmp_out_file),
+    ])
+    logger.info(f"[{SCRIPT_NAME}] Esecuzione FFmpeg xfade ({effect_slug}, {len(norm_items)} clip).")
+
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
+        print(
+            f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante l'unione finale con FFmpeg (log: {log_file.name}).{RESET}",
+            file=sys.stderr,
+        )
+        logger.error(f"[{SCRIPT_NAME}] Errore FFmpeg xfade (rc={proc.returncode}): {proc.stderr.strip()}")
+        sys.exit(1)
+
+
 def main() -> None:
     enable_ansi_console()
 
@@ -358,20 +572,10 @@ def main() -> None:
     logger, log_file = setup_step_logger(dirs["log"], SCRIPT_NAME)
     res = compute_system_resources(profile="merge")
 
-    fmt_slug = normalize_format(args.formato)
+    fmt_slug = _prompt_format(normalize_format(args.formato), args.auto)
     transition_name = (args.transition or "fade").strip().lower()
     if transition_name not in SUPPORTED_TRANSITIONS:
         transition_name = "fade"
-
-    if not args.auto:
-        print("Formato clip da unire:")
-        print("  1. 1080P [Default]")
-        print("  2. REEL")
-        sc_f = input("👉 Scelta [INVIO = mantieni/1080P]: ").strip().lower()
-        if sc_f in ("2", "reel"):
-            fmt_slug = "REEL"
-        elif sc_f in ("1", "1080p"):
-            fmt_slug = "1080P"
 
     use_fade = not args.no_fade
     use_flash = use_fade and (bool(args.flash) or transition_name == "basket_flash")
@@ -417,34 +621,10 @@ def main() -> None:
     step_tmp_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        total_n = len(selected_clips)
-        total_steps = total_n + 1
+        total_steps = len(selected_clips) + 1
         inv_steps = 1.0 / max(1, total_steps)
-        norm_results: list[dict | None] = [None] * total_n
-        workers = min(total_n, res["norm_workers"])
-        bar_lock = threading.Lock()
-        last_pct = -1
-
-        def _worker_norm(idx: int, clip_p: Path) -> tuple[int, Path, Path, float]:
-            dst_p = step_tmp_dir / f"norm_{idx:03d}.mp4"
-            dur, has_audio = probe_media_info(clip_p)
-            ok_norm, out_dur, err_norm = normalize_clip(
-                clip_p,
-                dst_p,
-                idx == 0,
-                idx == total_n - 1,
-                dur,
-                has_audio,
-                use_fade,
-                use_flash,
-                res,
-                logger,
-            )
-            if not ok_norm:
-                raise RuntimeError(f"Errore normalizzazione clip '{clip_p.name}': {err_norm}")
-            return idx, clip_p, dst_p, out_dur
-
         _emit_progress(0)
+
         with tqdm(
             total=total_steps,
             desc=f"06 | Unione Clip {fmt_slug}",
@@ -454,26 +634,22 @@ def main() -> None:
             bar_format="{desc}: {percentage:3.0f}%|{bar}| {n_fmt}/{total_fmt} - {postfix}",
         ) as bar:
             try:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = {
-                        pool.submit(_worker_norm, idx, clip_p): clip_p
-                        for idx, clip_p in enumerate(selected_clips)
-                    }
-                    for fut in as_completed(futures):
-                        idx, clip_p, dst_p, out_dur = fut.result()
-                        norm_results[idx] = {"path": dst_p, "duration": out_dur}
-                        with bar_lock:
-                            bar.set_postfix_str(format_clip_label(clip_p))
-                            bar.update(1)
-                            pct = int(round(bar.n * inv_steps * 100.0))
-                            if pct != last_pct:
-                                last_pct = pct
-                                _emit_progress(pct)
+                norm_items = _normalize_clips_parallel(
+                    selected_clips=selected_clips,
+                    step_tmp_dir=step_tmp_dir,
+                    use_fade=use_fade,
+                    use_flash=use_flash,
+                    res=res,
+                    logger=logger,
+                    bar=bar,
+                    inv_steps=inv_steps,
+                )
+            except SystemExit:
+                raise
             except Exception as e:
                 print(f"\n{RED}[X] [{SCRIPT_NAME}] {e} (log: {log_file.name}).{RESET}", file=sys.stderr)
                 sys.exit(1)
 
-            norm_items: list[dict] = [item for item in norm_results if item is not None]
             bar.set_postfix_str(stage_name)
 
             if len(norm_items) == 1:
@@ -483,106 +659,19 @@ def main() -> None:
                     copy_file_buffered(norm_items[0]["path"], tmp_out_file)
                 logger.info(f"[{SCRIPT_NAME}] Singola clip trasferita in '{tmp_out_file}'.")
             elif not use_fade:
-                concat_txt = step_tmp_dir / "concat_nofade.txt"
-                with open(concat_txt, "w", encoding="utf-8") as f:
-                    for it in norm_items:
-                        escaped = it["path"].resolve().as_posix().replace("'", "'\\''")
-                        f.write(f"file '{escaped}'\n")
-                cmd = [
-                    "ffmpeg",
-                    "-nostdin",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(concat_txt),
-                    "-c",
-                    "copy",
-                    "-movflags",
-                    "+faststart",
-                    str(tmp_out_file),
-                ]
-                logger.info(f"[{SCRIPT_NAME}] Esecuzione FFmpeg nofade (stream copy): {cmd}")
-                proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                if proc.returncode != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
-                    print(f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante l'unione senza fade con FFmpeg (log: {log_file.name}).{RESET}", file=sys.stderr)
-                    logger.error(f"[{SCRIPT_NAME}] Errore FFmpeg nofade (rc={proc.returncode}): {proc.stderr.strip()}")
-                    sys.exit(1)
+                _merge_without_fade(norm_items, step_tmp_dir, tmp_out_file, logger, log_file)
             else:
-                cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
-                for item in norm_items:
-                    cmd.extend(["-i", str(item["path"])])
-
-                fc_parts = []
-                for idx in range(len(norm_items)):
-                    fc_parts.append(f"[{idx}:v]settb=AVTB[vt{idx}]")
-
-                cur_dur = norm_items[0]["duration"]
-                cycle_len = len(CYCLE_MIX_LIST)
-                for i in range(len(norm_items) - 1):
-                    nxt_dur = norm_items[i + 1]["duration"]
-                    if transition_name == "cycle_mix":
-                        raw_tr = CYCLE_MIX_LIST[i % cycle_len]
-                        tr_step = resolve_xfade_transition_name(raw_tr, available_xfade, logger)
-                        base_d = FADE_DURATION
-                    elif transition_name == "basket_flash":
-                        tr_step = resolve_xfade_transition_name("fade", available_xfade, logger)
-                        base_d = 0.55
-                    else:
-                        tr_step = resolve_xfade_transition_name(transition_name, available_xfade, logger)
-                        base_d = FADE_DURATION
-
-                    fade_d = min(base_d, cur_dur * 0.45, nxt_dur * 0.45)
-                    offset = max(0.0, cur_dur - fade_d)
-                    v1 = "[vt0]" if i == 0 else f"[v{i}]"
-                    v2 = f"[vt{i + 1}]"
-                    is_last_step = i == len(norm_items) - 2
-                    vo_raw = f"[vraw{i + 1}]"
-                    vo = "[vout]" if is_last_step else f"[v{i + 1}]"
-                    a1 = f"[{i}:a]" if i == 0 else f"[a{i}]"
-                    a2 = f"[{i + 1}:a]"
-                    ao = f"[a{i + 1}]" if i < len(norm_items) - 2 else "[aout]"
-
-                    fc_parts.append(f"{v1}{v2}xfade=transition={tr_step}:duration={fade_d:.3f}:offset={offset:.3f}{vo_raw}")
-                    if use_flash and fade_d > 0.04:
-                        pulse_dur = min(FLASH_DURATION, fade_d * 0.45)
-                        flash_start = offset + (fade_d - pulse_dur) * 0.50
-                        flash_end = flash_start + pulse_dur
-                        soft_start = max(offset, flash_start - pulse_dur * 0.45)
-                        soft_end = min(offset + fade_d, flash_end + pulse_dur * 0.45)
-                        fc_parts.append(
-                            f"{vo_raw}"
-                            f"drawbox=x=0:y=0:w=iw:h=ih:color=white@0.45:t=fill:enable='between(t,{soft_start:.3f},{soft_end:.3f})',"
-                            f"drawbox=x=0:y=0:w=iw:h=ih:color=white@0.90:t=fill:enable='between(t,{flash_start:.3f},{flash_end:.3f})'"
-                            f"{vo}"
-                        )
-                    else:
-                        fc_parts.append(f"{vo_raw}null{vo}")
-
-                    fc_parts.append(f"{a1}{a2}acrossfade=d={fade_d:.3f}{ao}")
-                    cur_dur = offset + nxt_dur
-
-                cmd.extend([
-                    "-filter_complex",
-                    ";".join(fc_parts),
-                    "-map",
-                    "[vout]",
-                    "-map",
-                    "[aout]",
-                    *build_encode_args(res["preset"], res["threads"], faststart=True),
-                    str(tmp_out_file),
-                ])
-                logger.info(f"[{SCRIPT_NAME}] Esecuzione FFmpeg xfade ({effect_slug}, {len(norm_items)} clip).")
-
-                proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                if proc.returncode != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
-                    print(f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante l'unione finale con FFmpeg (log: {log_file.name}).{RESET}", file=sys.stderr)
-                    logger.error(f"[{SCRIPT_NAME}] Errore FFmpeg xfade (rc={proc.returncode}): {proc.stderr.strip()}")
-                    sys.exit(1)
+                _merge_with_xfade(
+                    norm_items=norm_items,
+                    transition_name=transition_name,
+                    use_flash=use_flash,
+                    effect_slug=effect_slug,
+                    available_xfade=available_xfade,
+                    tmp_out_file=tmp_out_file,
+                    res=res,
+                    logger=logger,
+                    log_file=log_file,
+                )
 
             bar.update(1)
             _emit_progress(100)
