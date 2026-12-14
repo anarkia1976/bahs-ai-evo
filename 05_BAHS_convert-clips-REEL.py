@@ -374,11 +374,31 @@ def crea_clip_1080p_se_mancano(
     return clips_1080
 
 
+def _parse_ffprobe_rate(rate_str: str | None) -> float:
+    raw = str(rate_str or "").strip()
+    if not raw or raw == "0/0":
+        return 0.0
+    if "/" in raw:
+        num_s, den_s = raw.split("/", 1)
+        try:
+            num_f, den_f = float(num_s), float(den_s)
+            return (num_f / den_f) if den_f > 0 else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        return float(raw)
+    except ValueError:
+        return 0.0
+
+
 def probe_video_streams(path: Path) -> dict:
     info = {
         "width": 0,
         "height": 0,
         "fps": 30.0,
+        "r_fps": 30.0,
+        "avg_fps": 30.0,
+        "is_vfr": False,
         "nb_frames": 0,
         "duration": 0.0,
         "has_audio": False,
@@ -388,7 +408,7 @@ def probe_video_streams(path: Path) -> dict:
         "-v",
         "error",
         "-show_entries",
-        "format=duration:stream=codec_type,width,height,r_frame_rate,nb_frames",
+        "format=duration:stream=codec_type,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration",
         "-of",
         "json",
         str(path),
@@ -413,24 +433,41 @@ def probe_video_streams(path: Path) -> dict:
         if ctype == "video" and info["width"] == 0:
             info["width"] = int(st.get("width") or 0)
             info["height"] = int(st.get("height") or 0)
-            rfr = str(st.get("r_frame_rate") or "30/1")
-            if "/" in rfr:
-                num_s, den_s = rfr.split("/", 1)
-                try:
-                    num_f, den_f = float(num_s), float(den_s)
-                    if den_f > 0:
-                        info["fps"] = num_f / den_f
-                except ValueError:
-                    pass
-            else:
-                try:
-                    info["fps"] = max(1.0, float(rfr))
-                except ValueError:
-                    pass
+
+            st_dur = 0.0
             try:
-                info["nb_frames"] = int(st.get("nb_frames") or 0)
+                st_dur = max(0.0, float(st.get("duration") or 0.0))
             except (TypeError, ValueError):
-                info["nb_frames"] = 0
+                st_dur = 0.0
+            if st_dur > 0.0:
+                info["duration"] = st_dur
+
+            r_fps = _parse_ffprobe_rate(st.get("r_frame_rate"))
+            avg_fps = _parse_ffprobe_rate(st.get("avg_frame_rate"))
+
+            try:
+                nb_f = int(st.get("nb_frames") or 0)
+            except (TypeError, ValueError):
+                nb_f = 0
+            info["nb_frames"] = nb_f
+
+            calc_fps = (nb_f / info["duration"]) if (nb_f > 0 and info["duration"] > 0.0) else 0.0
+
+            chosen_fps = (
+                avg_fps
+                if avg_fps > 1.0
+                else (calc_fps if calc_fps > 1.0 else (r_fps if r_fps > 1.0 else 30.0))
+            )
+            if r_fps > 1.0 and avg_fps > 1.0 and abs(r_fps - avg_fps) > 0.5:
+                info["is_vfr"] = True
+            if calc_fps > 1.0 and chosen_fps > 1.0 and abs(calc_fps - chosen_fps) > 0.5:
+                info["is_vfr"] = True
+                chosen_fps = calc_fps
+
+            info["r_fps"] = r_fps if r_fps > 1.0 else chosen_fps
+            info["avg_fps"] = avg_fps if avg_fps > 1.0 else chosen_fps
+            info["fps"] = round(chosen_fps, 3)
+
         elif ctype == "audio":
             info["has_audio"] = True
 
@@ -438,6 +475,66 @@ def probe_video_streams(path: Path) -> dict:
         info["nb_frames"] = int(round(info["duration"] * info["fps"]))
 
     return info
+
+
+def prepare_cfr_input_clip(
+    clip_path: Path,
+    tmp_dir: Path,
+    meta: dict,
+    threads: int,
+    logger: logging.Logger,
+    verbose: bool = False,
+) -> tuple[Path, Path | None, float]:
+    raw_fps = float(meta.get("fps") or 30.0)
+    cfr_fps = raw_fps if raw_fps > 1.0 else 30.0
+    if not meta.get("is_vfr", False):
+        return clip_path, None, cfr_fps
+
+    cfr_tmp = tmp_dir / f"{clip_path.stem}_cfr_{os.getpid()}_{threading.get_ident()}.mp4"
+    cleanup_temp_paths([cfr_tmp], logger)
+
+    if verbose:
+        logger.info(
+            f"[{SCRIPT_NAME}] [VERBOSE] '{clip_path.name}' rilevato VFR "
+            f"(r_fps={meta.get('r_fps'):.3f}, avg_fps={meta.get('avg_fps'):.3f}) -> "
+            f"normalizzazione CFR a {cfr_fps:.3f} fps."
+        )
+
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(clip_path),
+        "-vf",
+        f"fps={cfr_fps:.6f}",
+        "-fps_mode",
+        "cfr",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "14",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-an",
+        "-threads",
+        str(max(1, threads)),
+        str(cfr_tmp),
+    ]
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if proc.returncode != 0 or not cfr_tmp.is_file() or cfr_tmp.stat().st_size == 0:
+        cleanup_temp_paths([cfr_tmp], logger)
+        logger.warning(
+            f"[{SCRIPT_NAME}] Normalizzazione CFR fallita per '{clip_path.name}', uso sorgente originale: "
+            f"{proc.stderr.strip()}"
+        )
+        return clip_path, None, cfr_fps
+
+    return cfr_tmp, cfr_tmp, cfr_fps
 
 
 def compute_crop_box(center_x: float, frame_w: int, frame_h: int) -> tuple[int, int, int, int]:
@@ -561,7 +658,7 @@ def detect_centers_in_clip(
     finally:
         cap.release()
 
-    actual_frames = max(len(frames_cache), total_frames, 1)
+    actual_frames = len(frames_cache) if frames_cache else max(total_frames, 1)
     detected_frames = sorted(raw_ball_centers.keys())
 
     interpolated: dict[int, float] = dict(raw_ball_centers)
@@ -917,39 +1014,33 @@ def render_reel_clip(
         return False, f"Nessun frame letto in memoria per '{clip_path.name}'."
 
     safe_fps = fps if fps and fps > 1.0 else 30.0
-    raw_video_tmp = tmp_out_file.with_name(f"{tmp_out_file.stem}_raw.mp4")
 
     if verbose:
         logger.info(
-            f"[{SCRIPT_NAME}] [VERBOSE] Rendering REEL '{clip_path.name}' -> {TARGET_W}x{TARGET_H} @ {safe_fps:.2f}fps "
+            f"[{SCRIPT_NAME}] [VERBOSE] Rendering REEL '{clip_path.name}' -> {TARGET_W}x{TARGET_H} @ {safe_fps:.3f}fps "
             f"(encoder={encoder}, preset={preset}, threads={threads}, has_audio={has_audio})."
         )
 
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(raw_video_tmp), fourcc, safe_fps, (TARGET_W, TARGET_H))
-    if not writer.isOpened():
-        return False, f"Impossibile inizializzare VideoWriter per '{raw_video_tmp.name}'."
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{TARGET_W}x{TARGET_H}",
+        "-r",
+        f"{safe_fps:.6f}",
+        "-i",
+        "pipe:0",
+    ]
 
-    try:
-        default_cx = frame_w * 0.5
-        interp_mode = cv2.INTER_AREA if (frame_h > TARGET_H or (frame_h * ASPECT_RATIO) > TARGET_W) else cv2.INTER_LINEAR
-        for idx, frame in enumerate(frames_cache):
-            cx = centers[idx] if idx < len(centers) else (centers[-1] if centers else default_cx)
-            x1, y1, cw, ch = compute_crop_box(cx, frame_w, frame_h)
-            cropped = frame[y1 : y1 + ch, x1 : x1 + cw]
-            if cropped.shape[1] != TARGET_W or cropped.shape[0] != TARGET_H:
-                resized = cv2.resize(cropped, (TARGET_W, TARGET_H), interpolation=interp_mode)
-            else:
-                resized = cropped
-            writer.write(resized)
-    finally:
-        writer.release()
-
-    if not raw_video_tmp.is_file() or raw_video_tmp.stat().st_size == 0:
-        cleanup_temp_paths([raw_video_tmp], logger)
-        return False, f"Rendering OpenCV vuoto per '{clip_path.name}'."
-
-    cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(raw_video_tmp)]
     if has_audio:
         cmd.extend(["-i", str(clip_path), "-map", "0:v:0", "-map", "1:a:0?", "-c:a", "aac", "-b:a", "192k"])
     else:
@@ -970,15 +1061,73 @@ def render_reel_clip(
     else:
         cmd.extend(["-c:v", "libx264", "-crf", "18", "-preset", preset, "-pix_fmt", "yuv420p"])
 
-    cmd.extend(["-threads", str(max(1, threads)), "-movflags", "+faststart", str(tmp_out_file)])
-    try:
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    finally:
-        cleanup_temp_paths([raw_video_tmp], logger)
+    cmd.extend([
+        "-r",
+        f"{safe_fps:.6f}",
+        "-fps_mode",
+        "cfr",
+        "-shortest",
+        "-threads",
+        str(max(1, threads)),
+        "-movflags",
+        "+faststart",
+        str(tmp_out_file),
+    ])
 
-    if proc.returncode != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
-        err_msg = proc.stderr.strip() or f"returncode={proc.returncode}"
-        return False, f"Errore mux FFmpeg per '{clip_path.name}': {err_msg}"
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    pipe_exc: Exception | None = None
+    try:
+        assert proc.stdin is not None
+        default_cx = frame_w * 0.5
+        interp_mode = cv2.INTER_AREA if (frame_h > TARGET_H or (frame_h * ASPECT_RATIO) > TARGET_W) else cv2.INTER_LINEAR
+        for idx, frame in enumerate(frames_cache):
+            cx = centers[idx] if idx < len(centers) else (centers[-1] if centers else default_cx)
+            x1, y1, cw, ch = compute_crop_box(cx, frame_w, frame_h)
+            cropped = frame[y1 : y1 + ch, x1 : x1 + cw]
+            if cropped.shape[1] != TARGET_W or cropped.shape[0] != TARGET_H:
+                resized = cv2.resize(cropped, (TARGET_W, TARGET_H), interpolation=interp_mode)
+            else:
+                resized = cropped
+            if not resized.flags["C_CONTIGUOUS"]:
+                resized = resized.copy()
+            proc.stdin.write(resized.tobytes())
+    except (BrokenPipeError, OSError) as exc:
+        pipe_exc = exc
+    except Exception as exc:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        cleanup_temp_paths([tmp_out_file], logger)
+        return False, f"Errore preparazione frame per '{clip_path.name}': {exc}"
+    finally:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    stderr_bytes = b""
+    if proc.stderr is not None:
+        try:
+            stderr_bytes = proc.stderr.read()
+        finally:
+            proc.stderr.close()
+    rc = proc.wait()
+
+    if rc != 0 or pipe_exc is not None or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
+        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+        if not err_msg and pipe_exc is not None:
+            err_msg = f"pipe interrotta ({pipe_exc})"
+        elif not err_msg:
+            err_msg = f"returncode={rc}"
+        cleanup_temp_paths([tmp_out_file], logger)
+        return False, f"Errore encoding FFmpeg per '{clip_path.name}': {err_msg}"
 
     return True, ""
 
@@ -1132,10 +1281,20 @@ def main() -> None:
     def _process_clip(item: tuple[Path, Path, Path]) -> tuple[str, str]:
         clip_p, out_p, tmp_p = item
         frames_cache: list = []
+        cfr_tmp_p: Path | None = None
         try:
             meta = probe_video_streams(clip_p)
-            centers, frames_cache, det_w, det_h, clip_stats = detect_centers_in_clip(
+            read_clip_p, cfr_tmp_p, cfr_fps = prepare_cfr_input_clip(
                 clip_path=clip_p,
+                tmp_dir=dirs["tmp"],
+                meta=meta,
+                threads=res["threads_per_worker"],
+                logger=logger,
+                verbose=bool(args.verbose),
+            )
+
+            centers, frames_cache, det_w, det_h, clip_stats = detect_centers_in_clip(
+                clip_path=read_clip_p,
                 model=model,
                 device_str=gpu_info["primary_device"],
                 conf_thresh=float(args.conf),
@@ -1149,7 +1308,7 @@ def main() -> None:
             eff_w = det_w or meta["width"] or 1920
             eff_h = det_h or meta["height"] or 1080
 
-            clip_stats["fps"] = meta["fps"]
+            clip_stats["fps"] = cfr_fps
             clip_stats["max_raw_step_px"] = max(
                 (abs(centers[i] - centers[i - 1]) for i in range(1, len(centers))),
                 default=0.0,
@@ -1174,7 +1333,7 @@ def main() -> None:
                 centers=smoothed,
                 frame_w=eff_w,
                 frame_h=eff_h,
-                fps=meta["fps"],
+                fps=cfr_fps,
                 has_audio=meta["has_audio"],
                 encoder=gpu_info["ff_encoder"],
                 preset=res["preset"],
@@ -1193,6 +1352,8 @@ def main() -> None:
             return clip_p.name, str(exc)
         finally:
             frames_cache.clear()
+            if cfr_tmp_p is not None:
+                cleanup_temp_paths([cfr_tmp_p], logger)
 
     errors: list[tuple[str, str]] = []
     _emit_progress(0)
