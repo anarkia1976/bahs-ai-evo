@@ -10,8 +10,8 @@ from tqdm import tqdm
 
 from bahs_core import (
     RED,
-    YELLOW,
     RESET,
+    YELLOW,
     cleanup_temp_paths,
     compute_system_resources,
     enable_ansi_console,
@@ -130,6 +130,22 @@ def seek_to_seconds(
     return True, frame, target_frame, target_frame * inv_fps
 
 
+def _apply_seek(
+    cap,
+    target_sec: float,
+    fps: float,
+    inv_fps: float,
+    total_frames: int,
+) -> tuple[bool, object, int, float, float, float]:
+    ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
+        cap, target_sec, fps, inv_fps, total_frames
+    )
+    if not ok_seek or frame is None:
+        return False, None, actual_idx, actual_sec, 0.0, 0.0
+    anchor_wall = time.perf_counter()
+    return True, frame, actual_idx, actual_sec, anchor_wall, actual_sec
+
+
 def porta_in_primo_piano(window_title: str) -> None:
     if os.name == "nt":
         try:
@@ -155,6 +171,50 @@ def _save_timestamps_atomic(
         os.replace(tmp_file, txt_path)
     finally:
         cleanup_temp_paths([tmp_file], logger)
+
+
+def _select_target_timestamp_file(out_dir: Path, tipo_slug: str, fmt_slug: str) -> Path:
+    specific_txt, generic_txt = resolve_timestamp_files(out_dir, tipo_slug, fmt_slug)
+    if tipo_slug.upper() == "HIGHLIGHTS" and fmt_slug == "REEL" and has_valid_timestamps(generic_txt):
+        return generic_txt
+    return specific_txt
+
+
+def _confirm_existing_timestamps(
+    txt_path: Path,
+    existing_timestamps: list[str],
+    out_dir: Path,
+    auto: bool,
+    logger: logging.Logger,
+) -> str:
+    """Ritorna 'overwrite', 'skip' oppure 'abort'."""
+    if not txt_path.is_file() or txt_path.stat().st_size == 0:
+        return "overwrite"
+
+    if auto:
+        logger.info(f"[{SCRIPT_NAME}] Modalità --auto: sovrascrittura '{txt_path}'.")
+        return "overwrite"
+
+    logger.warning(f"[{SCRIPT_NAME}] File timestamp '{txt_path}' già esistente (voci={len(existing_timestamps)}).")
+    print(f"\n{YELLOW}[!] ATTENZIONE: File '{txt_path.name}' già presente in 'OUT/' ({len(existing_timestamps)} timestamp).{RESET}")
+    print("   1. Sovrascrivi e registra nuovi timestamp")
+    print("   2. Salta (mantieni timestamp esistenti)")
+    print("   3. Interrompi script")
+    while True:
+        sc = input("👉 Scelta [INVIO = 2 Salta]: ").strip()
+        if sc in ("", "2"):
+            if existing_timestamps:
+                sync_generic_timestamps(txt_path, out_dir, logger, overwrite_generic=False)
+            logger.info(f"[{SCRIPT_NAME}] Completato (SKIP): mantenuto '{txt_path}'.")
+            return "skip"
+        if sc == "1":
+            logger.info(f"[{SCRIPT_NAME}] Scelta utente: sovrascrittura '{txt_path}'.")
+            return "overwrite"
+        if sc == "3":
+            print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
+            logger.info(f"[{SCRIPT_NAME}] Interrotto dall'utente su file esistente.")
+            return "abort"
+        print(f"{RED}[!] Scelta non valida.{RESET}")
 
 
 def main() -> None:
@@ -185,42 +245,14 @@ def main() -> None:
         f"speed={speed:g} | auto={args.auto} | risorse={res}"
     )
 
-    specific_txt, generic_txt = resolve_timestamp_files(dirs["out"], tipo_slug, fmt_slug)
-    if tipo_slug.upper() == "HIGHLIGHTS" and fmt_slug == "REEL" and has_valid_timestamps(generic_txt):
-        txt_path = generic_txt
-    else:
-        txt_path = specific_txt
-
+    txt_path = _select_target_timestamp_file(dirs["out"], tipo_slug, fmt_slug)
     existing_timestamps = controlla_timestamp_out(dirs["out"], txt_path, logger)
     logger.info(f"[{SCRIPT_NAME}] Sessione impostata: '{session_label}' | target_txt='{txt_path}'")
 
-    overwrite_mode = False
-    if txt_path.is_file() and txt_path.stat().st_size > 0:
-        if args.auto:
-            overwrite_mode = True
-            logger.info(f"[{SCRIPT_NAME}] Modalità --auto: sovrascrittura '{txt_path}'.")
-        else:
-            logger.warning(f"[{SCRIPT_NAME}] File timestamp '{txt_path}' già esistente (voci={len(existing_timestamps)}).")
-            print(f"\n{YELLOW}[!] ATTENZIONE: File '{txt_path.name}' già presente in 'OUT/' ({len(existing_timestamps)} timestamp).{RESET}")
-            print("   1. Sovrascrivi e registra nuovi timestamp")
-            print("   2. Salta (mantieni timestamp esistenti)")
-            print("   3. Interrompi script")
-            while True:
-                sc = input("👉 Scelta [INVIO = 2 Salta]: ").strip()
-                if sc in ("", "2"):
-                    if existing_timestamps:
-                        sync_generic_timestamps(txt_path, dirs["out"], logger, overwrite_generic=False)
-                    logger.info(f"[{SCRIPT_NAME}] Completato (SKIP): mantenuto '{txt_path}'.")
-                    return
-                if sc == "1":
-                    overwrite_mode = True
-                    logger.info(f"[{SCRIPT_NAME}] Scelta utente: sovrascrittura '{txt_path}'.")
-                    break
-                if sc == "3":
-                    print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}")
-                    logger.info(f"[{SCRIPT_NAME}] Interrotto dall'utente su file esistente.")
-                    return
-                print(f"{RED}[!] Scelta non valida.{RESET}")
+    mode = _confirm_existing_timestamps(txt_path, existing_timestamps, dirs["out"], args.auto, logger)
+    if mode in ("skip", "abort"):
+        return
+    overwrite_mode = mode == "overwrite"
 
     default_video_name = f"{tipo_slug}_{fmt_slug}_merged_orig.mp4"
     video_path = resolve_merged_orig_path(dirs["out"], tipo_slug, fmt_slug, None)
@@ -306,7 +338,7 @@ def main() -> None:
                     if target_idx > current_frame_idx:
                         frames_to_advance = target_idx - current_frame_idx
                         if frames_to_advance >= LARGE_SKIP_FRAMES_THRESHOLD:
-                            ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
+                            ok_seek, frame, actual_idx, actual_sec, anchor_wall, anchor_vid = _apply_seek(
                                 cap, expected_sec, fps, inv_fps, total_frames
                             )
                             if not ok_seek or frame is None:
@@ -314,15 +346,13 @@ def main() -> None:
                             current_frame = frame
                             current_frame_idx = actual_idx
                             current_sec = actual_sec
-                            anchor_wall = time.perf_counter()
-                            anchor_vid = current_sec
                         else:
                             grabbed_ok = True
-                            for _ in range(frames_to_advance - 1):
+                            for _ in range(frames_to_advance):
                                 if not cap.grab():
                                     grabbed_ok = False
                                     break
-                            if not grabbed_ok or not cap.grab():
+                            if not grabbed_ok:
                                 break
                             ret, frame = cap.retrieve()
                             if not ret or frame is None:
@@ -361,7 +391,10 @@ def main() -> None:
 
                 key = cv2.waitKey(wait_ms) & 0xFF
                 if key in (ord("q"), ord("Q")):
-                    logger.info(f"[{SCRIPT_NAME}] Uscita dal player tramite tasto Q al frame {current_frame_idx} ({seconds_to_time_str(current_sec)}).")
+                    logger.info(
+                        f"[{SCRIPT_NAME}] Uscita dal player tramite tasto Q al frame {current_frame_idx} "
+                        f"({seconds_to_time_str(current_sec)})."
+                    )
                     break
                 elif key in (ord("p"), ord("P")):
                     paused = not paused
@@ -370,60 +403,36 @@ def main() -> None:
                         anchor_wall = time.perf_counter()
                         anchor_vid = current_sec
                         porta_in_primo_piano(window_title)
-                elif key in (ord("f"), ord("F")):
-                    ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
-                        cap, current_sec + 5.0, fps, inv_fps, total_frames
+                elif key in (ord("f"), ord("F"), ord("r"), ord("R"), ord("g"), ord("G"), ord("t"), ord("T")):
+                    delta_map = {
+                        ord("f"): 5.0,
+                        ord("F"): 5.0,
+                        ord("r"): -5.0,
+                        ord("R"): -5.0,
+                        ord("g"): JUMP_5MIN_SEC,
+                        ord("G"): JUMP_5MIN_SEC,
+                        ord("t"): -JUMP_5MIN_SEC,
+                        ord("T"): -JUMP_5MIN_SEC,
+                    }
+                    ok_seek, frame, actual_idx, actual_sec, anchor_wall, anchor_vid = _apply_seek(
+                        cap, current_sec + delta_map[key], fps, inv_fps, total_frames
                     )
                     if not ok_seek or frame is None:
                         break
                     current_frame = frame
                     current_frame_idx = actual_idx
                     current_sec = actual_sec
-                    anchor_wall = time.perf_counter()
-                    anchor_vid = current_sec
                     needs_redraw = True
-                elif key in (ord("r"), ord("R")):
-                    ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
-                        cap, current_sec - 5.0, fps, inv_fps, total_frames
-                    )
-                    if not ok_seek or frame is None:
-                        break
-                    current_frame = frame
-                    current_frame_idx = actual_idx
-                    current_sec = actual_sec
-                    anchor_wall = time.perf_counter()
-                    anchor_vid = current_sec
-                    needs_redraw = True
-                elif key in (ord("g"), ord("G")):
-                    ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
-                        cap, current_sec + JUMP_5MIN_SEC, fps, inv_fps, total_frames
-                    )
-                    if not ok_seek or frame is None:
-                        break
-                    current_frame = frame
-                    current_frame_idx = actual_idx
-                    current_sec = actual_sec
-                    anchor_wall = time.perf_counter()
-                    anchor_vid = current_sec
-                    needs_redraw = True
-                    logger.info(
-                        f"[{SCRIPT_NAME}] Avanzamento +5m tramite tasto G -> frame {current_frame_idx} ({seconds_to_time_str(current_sec)})."
-                    )
-                elif key in (ord("t"), ord("T")):
-                    ok_seek, frame, actual_idx, actual_sec = seek_to_seconds(
-                        cap, current_sec - JUMP_5MIN_SEC, fps, inv_fps, total_frames
-                    )
-                    if not ok_seek or frame is None:
-                        break
-                    current_frame = frame
-                    current_frame_idx = actual_idx
-                    current_sec = actual_sec
-                    anchor_wall = time.perf_counter()
-                    anchor_vid = current_sec
-                    needs_redraw = True
-                    logger.info(
-                        f"[{SCRIPT_NAME}] Riavvolgimento -5m tramite tasto T -> frame {current_frame_idx} ({seconds_to_time_str(current_sec)})."
-                    )
+                    if key in (ord("g"), ord("G")):
+                        logger.info(
+                            f"[{SCRIPT_NAME}] Avanzamento +5m tramite tasto G -> frame {current_frame_idx} "
+                            f"({seconds_to_time_str(current_sec)})."
+                        )
+                    elif key in (ord("t"), ord("T")):
+                        logger.info(
+                            f"[{SCRIPT_NAME}] Riavvolgimento -5m tramite tasto T -> frame {current_frame_idx} "
+                            f"({seconds_to_time_str(current_sec)})."
+                        )
                 elif key == 32:
                     t_str = seconds_to_time_str(current_sec)
                     if t_str not in recorded_set:
