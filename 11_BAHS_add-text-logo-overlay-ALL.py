@@ -234,6 +234,32 @@ def build_motion_expressions(
     return str(target_x), str(target_y), alpha_fade
 
 
+def _motion_for_slot(
+    effect: str,
+    target_x: int,
+    target_y: int,
+    fontsize: int,
+    line_w: int,
+    target_w: int,
+    target_h: int,
+    trans_time: float,
+    hold_end: float,
+    duration_sec: float,
+) -> tuple[str, str, str]:
+    start_x = -line_w if effect in ("slide_left", "fade_slide_left") else target_w + 40
+    start_y = -fontsize - 20 if effect == "slide_down" else target_h + 20
+    return build_motion_expressions(
+        effect=effect,
+        target_x=target_x,
+        target_y=target_y,
+        start_x=start_x,
+        start_y=start_y,
+        trans_time=trans_time,
+        hold_end=hold_end,
+        duration_sec=duration_sec,
+    )
+
+
 def _ease_out_cubic(u: float) -> float:
     x = max(0.0, min(1.0, u))
     inv = 1.0 - x
@@ -290,7 +316,6 @@ def _render_blocks_reveal_band(
     t_out_end: float,
     fps: int,
     empty_rgba,
-    full_mask_l,
     zero_mask_l,
 ):
     """
@@ -300,14 +325,13 @@ def _render_blocks_reveal_band(
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img, "RGBA")
 
-    box_left = None
-    box_right = None
+    box_left: float | None = None
+    box_right: float | None = None
     reveal_frontier_x = float(text_x - 10)
 
     if t < t0:
         box_left = float(text_x)
         box_right = float(text_x + block_w)
-        reveal_frontier_x = float(text_x - 10)
     elif t < t_reveal_end:
         dur = max(1.0 / fps, t_reveal_end - t0)
         p = _ease_out_cubic((t - t0) / dur)
@@ -315,8 +339,6 @@ def _render_blocks_reveal_band(
         box_right = float(text_x + block_w)
         reveal_frontier_x = box_left + 8.0
     elif t < t_out_start:
-        box_left = None
-        box_right = None
         reveal_frontier_x = float(text_x + block_w + 50)
     elif t < t_out_mid:
         dur = max(1.0 / fps, t_out_mid - t_out_start)
@@ -331,8 +353,6 @@ def _render_blocks_reveal_band(
         box_right = float(text_x + block_w)
         reveal_frontier_x = float(text_x + block_w + 50)
     else:
-        box_left = None
-        box_right = None
         reveal_frontier_x = float(text_x + block_w + 50)
 
     if t >= t0:
@@ -342,19 +362,14 @@ def _render_blocks_reveal_band(
             _draw_text_with_shadow(txt_draw, (text_x, text_y), text, font)
             clip_x = max(text_x, min(width, int(round(reveal_frontier_x))))
             mask = Image.new("L", (width, height), 0)
-            mask_draw = ImageDraw.Draw(mask)
-            mask_draw.rectangle([0, 0, clip_x, height], fill=255)
-            img = Image.alpha_composite(
-                img,
-                Image.composite(txt_layer, empty_rgba, mask),
-            )
+            ImageDraw.Draw(mask).rectangle([0, 0, clip_x, height], fill=255)
+            img = Image.alpha_composite(img, Image.composite(txt_layer, empty_rgba, mask))
             draw = ImageDraw.Draw(img, "RGBA")
         elif t < t_out_mid:
             _draw_text_with_shadow(draw, (text_x, text_y), text, font)
         elif t < t_out_end and box_left is not None:
             txt_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-            txt_draw = ImageDraw.Draw(txt_layer, "RGBA")
-            _draw_text_with_shadow(txt_draw, (text_x, text_y), text, font)
+            _draw_text_with_shadow(ImageDraw.Draw(txt_layer, "RGBA"), (text_x, text_y), text, font)
             img = Image.alpha_composite(img, txt_layer)
             draw = ImageDraw.Draw(img, "RGBA")
 
@@ -364,11 +379,8 @@ def _render_blocks_reveal_band(
         cover_right = int(round(float(text_x) + float(block_w) * p))
         if cover_right > text_x:
             hide_mask = Image.new("L", (width, height), 0)
-            hide_draw = ImageDraw.Draw(hide_mask)
-            hide_draw.rectangle([text_x, block_y, cover_right, block_y + block_h], fill=255)
-            cur_a = img.split()[3]
-            new_a = Image.composite(zero_mask_l, cur_a, hide_mask)
-            img.putalpha(new_a)
+            ImageDraw.Draw(hide_mask).rectangle([text_x, block_y, cover_right, block_y + block_h], fill=255)
+            img.putalpha(Image.composite(zero_mask_l, img.split()[3], hide_mask))
             draw = ImageDraw.Draw(img, "RGBA")
 
     if box_left is not None and box_right is not None:
@@ -380,6 +392,15 @@ def _render_blocks_reveal_band(
             draw.rectangle([x0, y0, x1, y1], fill=(255, 255, 255, 255))
 
     return img
+
+
+def _band_timing(start_t: float, trans_time: float, hold_end: float, duration_sec: float, delay_offset: float = 0.0):
+    t0 = start_t
+    t_rev = min(duration_sec, t0 + max(0.22, trans_time * 0.72))
+    t_out_s = max(t_rev + 0.05, hold_end + delay_offset)
+    t_out_m = min(duration_sec, t_out_s + max(0.20, trans_time * 0.55))
+    t_out_e = min(duration_sec, t_out_m + max(0.18, trans_time * 0.45))
+    return t0, t_rev, t_out_s, t_out_m, t_out_e
 
 
 def generate_blocks_reveal_sequence(
@@ -437,25 +458,14 @@ def generate_blocks_reveal_sequence(
     sum_font = _load_pil_font(sum_font_path, sum_fontsize) if sum_enabled else None
 
     t0_top = 0.0
-    t_rev_top = t0_top + max(0.22, trans_time * 0.70)
-    t_out_s_top = max(t_rev_top + 0.05, hold_end)
-    t_out_m_top = min(duration_sec, t_out_s_top + max(0.20, trans_time * 0.55))
-    t_out_e_top = min(duration_sec, t_out_m_top + max(0.18, trans_time * 0.45))
-
     t0_sub = 0.14 if top_enabled else 0.0
-    t_rev_sub = min(duration_sec, t0_sub + max(0.24, trans_time * 0.75))
-    t_out_s_sub = max(t_rev_sub + 0.05, hold_end + 0.08)
-    t_out_m_sub = min(duration_sec, t_out_s_sub + max(0.22, trans_time * 0.55))
-    t_out_e_sub = min(duration_sec, t_out_m_sub + max(0.18, trans_time * 0.45))
-
     t0_sum = (t0_sub + 0.14) if sub_enabled else (0.14 if top_enabled else 0.0)
-    t_rev_sum = min(duration_sec, t0_sum + max(0.24, trans_time * 0.75))
-    t_out_s_sum = max(t_rev_sum + 0.05, hold_end + 0.14)
-    t_out_m_sum = min(duration_sec, t_out_s_sum + max(0.22, trans_time * 0.55))
-    t_out_e_sum = min(duration_sec, t_out_m_sum + max(0.18, trans_time * 0.45))
+
+    top_times = _band_timing(t0_top, trans_time, hold_end, duration_sec, 0.0)
+    sub_times = _band_timing(t0_sub, trans_time, hold_end, duration_sec, 0.08)
+    sum_times = _band_timing(t0_sum, trans_time, hold_end, duration_sec, 0.14)
 
     empty_rgba = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    full_mask_l = Image.new("L", (width, height), 255)
     zero_mask_l = Image.new("L", (width, height), 0)
 
     for idx in range(num_frames):
@@ -463,79 +473,33 @@ def generate_blocks_reveal_sequence(
         frame = Image.new("RGBA", (width, height), (0, 0, 0, 0))
 
         if top_enabled:
-            top_layer = _render_blocks_reveal_band(
-                width=width,
-                height=height,
-                text_x=top_x,
-                text_y=top_y,
-                text=top_text,
-                font=top_font,
-                block_w=top_block_w,
-                block_h=top_block_h,
-                block_y=top_block_y,
-                t=t,
-                t0=t0_top,
-                t_reveal_end=t_rev_top,
-                t_out_start=t_out_s_top,
-                t_out_mid=t_out_m_top,
-                t_out_end=t_out_e_top,
-                fps=fps,
-                empty_rgba=empty_rgba,
-                full_mask_l=full_mask_l,
-                zero_mask_l=zero_mask_l,
+            frame = Image.alpha_composite(
+                frame,
+                _render_blocks_reveal_band(
+                    width, height, top_x, top_y, top_text, top_font,
+                    top_block_w, top_block_h, top_block_y, t, *top_times, fps, empty_rgba, zero_mask_l,
+                ),
             )
-            frame = Image.alpha_composite(frame, top_layer)
 
         if sub_enabled:
-            sub_layer = _render_blocks_reveal_band(
-                width=width,
-                height=height,
-                text_x=sub_x,
-                text_y=sub_y,
-                text=sub_text,
-                font=sub_font,
-                block_w=sub_block_w,
-                block_h=sub_block_h,
-                block_y=sub_block_y,
-                t=t,
-                t0=t0_sub,
-                t_reveal_end=t_rev_sub,
-                t_out_start=t_out_s_sub,
-                t_out_mid=t_out_m_sub,
-                t_out_end=t_out_e_sub,
-                fps=fps,
-                empty_rgba=empty_rgba,
-                full_mask_l=full_mask_l,
-                zero_mask_l=zero_mask_l,
+            frame = Image.alpha_composite(
+                frame,
+                _render_blocks_reveal_band(
+                    width, height, sub_x, sub_y, sub_text, sub_font,
+                    sub_block_w, sub_block_h, sub_block_y, t, *sub_times, fps, empty_rgba, zero_mask_l,
+                ),
             )
-            frame = Image.alpha_composite(frame, sub_layer)
 
         if sum_enabled:
-            sum_layer = _render_blocks_reveal_band(
-                width=width,
-                height=height,
-                text_x=sum_x,
-                text_y=sum_y,
-                text=sum_text,
-                font=sum_font,
-                block_w=sum_block_w,
-                block_h=sum_block_h,
-                block_y=sum_block_y,
-                t=t,
-                t0=t0_sum,
-                t_reveal_end=t_rev_sum,
-                t_out_start=t_out_s_sum,
-                t_out_mid=t_out_m_sum,
-                t_out_end=t_out_e_sum,
-                fps=fps,
-                empty_rgba=empty_rgba,
-                full_mask_l=full_mask_l,
-                zero_mask_l=zero_mask_l,
+            frame = Image.alpha_composite(
+                frame,
+                _render_blocks_reveal_band(
+                    width, height, sum_x, sum_y, sum_text, sum_font,
+                    sum_block_w, sum_block_h, sum_block_y, t, *sum_times, fps, empty_rgba, zero_mask_l,
+                ),
             )
-            frame = Image.alpha_composite(frame, sum_layer)
 
-        frame_path = out_frames_dir / f"frame_{idx:04d}.png"
-        frame.save(frame_path, format="PNG", compress_level=1)
+        frame.save(out_frames_dir / f"frame_{idx:04d}.png", format="PNG", compress_level=1)
 
     logger.info(
         f"[{SCRIPT_NAME}] Sequenza Pillow 'a_blocchi' generata: {num_frames} frame ({fps} fps) in '{out_frames_dir}'"
@@ -650,8 +614,7 @@ def measure_text_width_px(text: str, font_path: Path | None, font_size: int) -> 
             pil_font = ImageFont.truetype(str(font_path), size=int(font_size))
             if Image is not None and ImageDraw is not None:
                 dummy_img = Image.new("L", (16, 16), 0)
-                draw = ImageDraw.Draw(dummy_img)
-                bbox = draw.textbbox((0, 0), clean_text, font=pil_font)
+                bbox = ImageDraw.Draw(dummy_img).textbbox((0, 0), clean_text, font=pil_font)
                 measured = int(round(bbox[2] - bbox[0]))
             else:
                 bbox = pil_font.getbbox(clean_text)
@@ -689,6 +652,88 @@ def compute_dynamic_line_width(
     return clamped_w, top_w, sub_w, sum_w
 
 
+def _compute_overlay_geometry(
+    fmt_slug: str,
+    has_logo: bool,
+    has_summary: bool,
+    top_text: str,
+    dynamic_text: str,
+    summary_text: str,
+    top_font_path: Path | None,
+    sub_font_path: Path | None,
+    sum_font_path: Path | None,
+    top_fontsize: int,
+    sub_fontsize: int,
+    sum_fontsize: int,
+) -> dict:
+    text_x = get_text_left_margin(fmt_slug)
+    right_margin = REEL_LOGO_MARGIN_X if fmt_slug == "REEL" else FHD_LOGO_MARGIN_X
+
+    if fmt_slug == "REEL":
+        target_w, target_h = REEL_WIDTH, REEL_HEIGHT
+        logo_w = REEL_LOGO_WIDTH
+        logo_margin_y = REEL_LOGO_MARGIN_Y
+        line_h = 3
+        line_gap_top = 10
+        line_gap_sub = 10
+        min_line_w = 240
+        logo_pad = 24
+        extra_pad = 16
+    else:
+        target_w, target_h = FHD_WIDTH, FHD_HEIGHT
+        logo_w = FHD_LOGO_WIDTH
+        logo_margin_y = FHD_LOGO_MARGIN_Y
+        line_h = 4
+        line_gap_top = 8
+        line_gap_sub = 10
+        min_line_w = 320
+        logo_pad = 28
+        extra_pad = 20
+
+    max_line_w = max(min_line_w, target_w - text_x - right_margin - (logo_w + logo_pad if has_logo else 0))
+    line_w, top_w, sub_w, sum_w = compute_dynamic_line_width(
+        top_text=top_text,
+        dynamic_text=dynamic_text,
+        summary_text=summary_text,
+        top_font_path=top_font_path,
+        sub_font_path=sub_font_path,
+        sum_font_path=sum_font_path,
+        top_fontsize=top_fontsize,
+        sub_fontsize=sub_fontsize,
+        sum_fontsize=sum_fontsize,
+        min_width=min_line_w,
+        max_width=max_line_w,
+        extra_padding=extra_pad,
+    )
+    layout_y = compute_overlay_vertical_layout(
+        fmt_slug=fmt_slug,
+        target_h=target_h,
+        margin_y=logo_margin_y,
+        top_fontsize=top_fontsize,
+        sub_fontsize=sub_fontsize,
+        sum_fontsize=sum_fontsize,
+        line_h=line_h,
+        line_gap_top=line_gap_top,
+        line_gap_sub=line_gap_sub,
+        has_summary=has_summary,
+    )
+    return {
+        "target_w": target_w,
+        "target_h": target_h,
+        "logo_w": logo_w,
+        "logo_margin_y": logo_margin_y,
+        "right_margin": right_margin,
+        "text_x": text_x,
+        "line_h": line_h,
+        "max_line_w": max_line_w,
+        "line_w": line_w,
+        "top_w": top_w,
+        "sub_w": sub_w,
+        "sum_w": sum_w,
+        **layout_y,
+    }
+
+
 def is_video_already_normalized(vid_info: dict, target_w: int, target_h: int) -> bool:
     return (
         vid_info["width"] == target_w
@@ -716,76 +761,55 @@ def parse_progress_ms(line: str) -> int | None:
     return None
 
 
-def find_font_by_stem(extra_dir: Path, stem_target: str) -> Path | None:
-    if not extra_dir.is_dir():
-        return None
-    stem_low = stem_target.strip().lower()
-    matches: list[Path] = []
-    for p in extra_dir.iterdir():
-        if p.stem.lower() != stem_low or p.suffix.lower() not in FONT_EXTS:
+def _find_valid_files(folder: Path, exts: tuple[str, ...]) -> list[Path]:
+    if not folder.is_dir():
+        return []
+    found: list[Path] = []
+    for p in folder.iterdir():
+        if p.suffix.lower() not in exts:
             continue
         try:
             if p.is_file() and p.stat().st_size > 0:
-                matches.append(p)
+                found.append(p)
         except OSError:
             continue
-    matches.sort()
+    found.sort()
+    return found
+
+
+def find_font_by_stem(extra_dir: Path, stem_target: str) -> Path | None:
+    stem_low = stem_target.strip().lower()
+    matches = [p for p in _find_valid_files(extra_dir, FONT_EXTS) if p.stem.lower() == stem_low]
     return matches[0] if matches else None
 
 
 def find_generic_font(extra_dir: Path) -> Path | None:
-    if not extra_dir.is_dir():
-        return None
     preferred_font = extra_dir / "font.ttf"
     try:
         if preferred_font.is_file() and preferred_font.stat().st_size > 0:
             return preferred_font
     except OSError:
         pass
-    font_candidates: list[Path] = []
-    for p in extra_dir.iterdir():
-        if p.suffix.lower() not in FONT_EXTS:
-            continue
-        try:
-            if p.is_file() and p.stat().st_size > 0:
-                font_candidates.append(p)
-        except OSError:
-            continue
-    font_candidates.sort()
-    return font_candidates[0] if font_candidates else None
+    candidates = _find_valid_files(extra_dir, FONT_EXTS)
+    return candidates[0] if candidates else None
 
 
 def find_extra_assets(extra_dir: Path) -> tuple[Path | None, Path | None, Path | None, Path | None]:
     logo_path: Path | None = None
-    if extra_dir.is_dir():
-        preferred_logo = extra_dir / "logo.png"
-        try:
-            if preferred_logo.is_file() and preferred_logo.stat().st_size > 0:
-                logo_path = preferred_logo
-        except OSError:
-            pass
+    preferred_logo = extra_dir / "logo.png"
+    try:
+        if preferred_logo.is_file() and preferred_logo.stat().st_size > 0:
+            logo_path = preferred_logo
+    except OSError:
+        pass
 
-        if logo_path is None:
-            exact_logos: list[Path] = []
-            fallback_logos: list[Path] = []
-            for p in extra_dir.iterdir():
-                if p.suffix.lower() not in LOGO_EXTS:
-                    continue
-                try:
-                    if not p.is_file() or p.stat().st_size <= 0:
-                        continue
-                except OSError:
-                    continue
-                if p.stem.lower() == "logo":
-                    exact_logos.append(p)
-                else:
-                    fallback_logos.append(p)
-            exact_logos.sort()
-            fallback_logos.sort()
-            if exact_logos:
-                logo_path = exact_logos[0]
-            elif fallback_logos:
-                logo_path = fallback_logos[0]
+    if logo_path is None:
+        logos = _find_valid_files(extra_dir, LOGO_EXTS)
+        exact_logos = [p for p in logos if p.stem.lower() == "logo"]
+        if exact_logos:
+            logo_path = exact_logos[0]
+        elif logos:
+            logo_path = logos[0]
 
     fallback_font = find_generic_font(extra_dir)
     font_title_path = find_font_by_stem(extra_dir, "font_title") or fallback_font
@@ -797,26 +821,23 @@ def find_extra_assets(extra_dir: Path) -> tuple[Path | None, Path | None, Path |
 def resolve_system_fallback_font() -> Path | None:
     if os.name == "nt":
         win_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-        for name in ("arialbd.ttf", "arial.ttf", "segoeui.ttf", "calibrib.ttf", "tahoma.ttf"):
-            cand = win_dir / name
-            try:
-                if cand.is_file() and cand.stat().st_size > 0:
-                    return cand
-            except OSError:
-                continue
+        candidates = [win_dir / name for name in ("arialbd.ttf", "arial.ttf", "segoeui.ttf", "calibrib.ttf", "tahoma.ttf")]
     else:
-        for cand_str in (
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-        ):
-            cand = Path(cand_str)
-            try:
-                if cand.is_file() and cand.stat().st_size > 0:
-                    return cand
-            except OSError:
-                continue
+        candidates = [
+            Path(p)
+            for p in (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+            )
+        ]
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
     return None
 
 
@@ -888,53 +909,20 @@ def build_overlay_filter_complex(
     eff_top_fs, eff_sub_fs, eff_sum_fs = resolve_font_sizes(
         fmt_slug, top_fontsize, sub_fontsize, sum_fontsize
     )
-    text_x = get_text_left_margin(fmt_slug)
-    right_margin = REEL_LOGO_MARGIN_X if fmt_slug == "REEL" else FHD_LOGO_MARGIN_X
-
-    if fmt_slug == "REEL":
-        target_w, target_h = REEL_WIDTH, REEL_HEIGHT
-        logo_w = REEL_LOGO_WIDTH
-        logo_margin_y = REEL_LOGO_MARGIN_Y
-        line_h = 3
-        line_gap_top = 10
-        line_gap_sub = 10
-        max_line_w = max(240, target_w - text_x - right_margin - (logo_w + 24 if has_logo else 0))
-        line_w, _, _, _ = compute_dynamic_line_width(
-            top_text=top_text,
-            dynamic_text=dynamic_text,
-            summary_text=clean_sum,
-            top_font_path=top_font_path,
-            sub_font_path=sub_font_path,
-            sum_font_path=sum_font_path,
-            top_fontsize=eff_top_fs,
-            sub_fontsize=eff_sub_fs,
-            sum_fontsize=eff_sum_fs,
-            min_width=240,
-            max_width=max_line_w,
-            extra_padding=16,
-        )
-    else:
-        target_w, target_h = FHD_WIDTH, FHD_HEIGHT
-        logo_w = FHD_LOGO_WIDTH
-        logo_margin_y = FHD_LOGO_MARGIN_Y
-        line_h = 4
-        line_gap_top = 8
-        line_gap_sub = 10
-        max_line_w = max(320, target_w - text_x - right_margin - (logo_w + 28 if has_logo else 0))
-        line_w, _, _, _ = compute_dynamic_line_width(
-            top_text=top_text,
-            dynamic_text=dynamic_text,
-            summary_text=clean_sum,
-            top_font_path=top_font_path,
-            sub_font_path=sub_font_path,
-            sum_font_path=sum_font_path,
-            top_fontsize=eff_top_fs,
-            sub_fontsize=eff_sub_fs,
-            sum_fontsize=eff_sum_fs,
-            min_width=320,
-            max_width=max_line_w,
-            extra_padding=20,
-        )
+    geom = _compute_overlay_geometry(
+        fmt_slug=fmt_slug,
+        has_logo=has_logo,
+        has_summary=has_summary,
+        top_text=top_text,
+        dynamic_text=dynamic_text,
+        summary_text=clean_sum,
+        top_font_path=top_font_path,
+        sub_font_path=sub_font_path,
+        sum_font_path=sum_font_path,
+        top_fontsize=eff_top_fs,
+        sub_fontsize=eff_sub_fs,
+        sum_fontsize=eff_sum_fs,
+    )
 
     filters: list[str] = []
 
@@ -942,81 +930,35 @@ def build_overlay_filter_complex(
         base_label = "[0:v]"
     else:
         filters.append(
-            f"[0:v]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[vbase]"
+            f"[0:v]scale={geom['target_w']}:{geom['target_h']}:force_original_aspect_ratio=decrease,"
+            f"pad={geom['target_w']}:{geom['target_h']}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[vbase]"
         )
         base_label = "[vbase]"
 
     if has_logo:
-        effective_logo_h = logo_h if logo_h > 0 else logo_w
-        logo_x = max(0, target_w - right_margin - logo_w)
-        logo_y = max(0, target_h - logo_margin_y - effective_logo_h)
-        logo_in_idx = 1
-        if clamped_opacity < 1.0:
-            filters.append(
-                f"[{logo_in_idx}:v]format=rgba,scale={logo_w}:-1,colorchannelmixer=aa={clamped_opacity:.3f}[logo]"
-            )
-        else:
-            filters.append(f"[{logo_in_idx}:v]format=rgba,scale={logo_w}:-1[logo]")
+        effective_logo_h = logo_h if logo_h > 0 else geom["logo_w"]
+        logo_x = max(0, geom["target_w"] - geom["right_margin"] - geom["logo_w"])
+        logo_y = max(0, geom["target_h"] - geom["logo_margin_y"] - effective_logo_h)
+        alpha_filter = f",colorchannelmixer=aa={clamped_opacity:.3f}" if clamped_opacity < 1.0 else ""
+        filters.append(f"[1:v]format=rgba,scale={geom['logo_w']}:-1{alpha_filter}[logo]")
         filters.append(f"{base_label}[logo]overlay=x={logo_x}:y={logo_y}:format=auto[v_logo]")
         cur_label = "[v_logo]"
     else:
         cur_label = base_label
 
-    layout_y = compute_overlay_vertical_layout(
-        fmt_slug=fmt_slug,
-        target_h=target_h,
-        margin_y=logo_margin_y,
-        top_fontsize=eff_top_fs,
-        sub_fontsize=eff_sub_fs,
-        sum_fontsize=eff_sum_fs,
-        line_h=line_h,
-        line_gap_top=line_gap_top,
-        line_gap_sub=line_gap_sub,
-        has_summary=has_summary,
-    )
-    top_y = layout_y["top_y"]
-    line_y = layout_y["line_y"]
-    sub_y = layout_y["sub_y"]
-    sum_y = layout_y["sum_y"]
+    text_x = geom["text_x"]
+    line_w = geom["line_w"]
+    target_w = geom["target_w"]
+    target_h = geom["target_h"]
 
-    top_start_x = -line_w if title_eff in ("slide_left", "fade_slide_left") else target_w + 40
-    top_start_y = -eff_top_fs - 20 if title_eff == "slide_down" else target_h + 20
-    top_x_expr, top_y_expr, top_alpha = build_motion_expressions(
-        effect=title_eff,
-        target_x=text_x,
-        target_y=top_y,
-        start_x=top_start_x,
-        start_y=top_start_y,
-        trans_time=trans_time,
-        hold_end=hold_end,
-        duration_sec=duration_sec,
+    top_x_expr, top_y_expr, top_alpha = _motion_for_slot(
+        title_eff, text_x, geom["top_y"], eff_top_fs, line_w, target_w, target_h, trans_time, hold_end, duration_sec
     )
-
-    sub_start_x = -line_w if sub_eff in ("slide_left", "fade_slide_left") else target_w + 40
-    sub_start_y = -eff_sub_fs - 20 if sub_eff == "slide_down" else target_h + 20
-    sub_x_expr, sub_y_expr, sub_alpha = build_motion_expressions(
-        effect=sub_eff,
-        target_x=text_x,
-        target_y=sub_y,
-        start_x=sub_start_x,
-        start_y=sub_start_y,
-        trans_time=trans_time,
-        hold_end=hold_end,
-        duration_sec=duration_sec,
+    sub_x_expr, sub_y_expr, sub_alpha = _motion_for_slot(
+        sub_eff, text_x, geom["sub_y"], eff_sub_fs, line_w, target_w, target_h, trans_time, hold_end, duration_sec
     )
-
-    sum_start_x = -line_w if sum_eff in ("slide_left", "fade_slide_left") else target_w + 40
-    sum_start_y = -eff_sum_fs - 20 if sum_eff == "slide_down" else target_h + 20
-    sum_x_expr, sum_y_expr, sum_alpha = build_motion_expressions(
-        effect=sum_eff,
-        target_x=text_x,
-        target_y=sum_y,
-        start_x=sum_start_x,
-        start_y=sum_start_y,
-        trans_time=trans_time,
-        hold_end=hold_end,
-        duration_sec=duration_sec,
+    sum_x_expr, sum_y_expr, sum_alpha = _motion_for_slot(
+        sum_eff, text_x, geom["sum_y"], eff_sum_fs, line_w, target_w, target_h, trans_time, hold_end, duration_sec
     )
 
     if not skip_top_drawtext:
@@ -1028,7 +970,7 @@ def build_overlay_filter_complex(
         cur_label = "[v_top]"
 
     filters.append(
-        f"{cur_label}drawbox=x={text_x}:y={line_y}:w={line_w}:h={line_h}:color={ffmpeg_line_col}@0.95:t=fill:"
+        f"{cur_label}drawbox=x={text_x}:y={geom['line_y']}:w={line_w}:h={geom['line_h']}:color={ffmpeg_line_col}@0.95:t=fill:"
         f"enable='between(t\\,0\\,{duration_sec})'[v_line]"
     )
     cur_label = "[v_line]"
@@ -1050,9 +992,7 @@ def build_overlay_filter_complex(
         cur_label = "[v_sum]"
 
     if pil_anim_input_idx is not None and pil_anim_duration_sec > 0:
-        filters.append(
-            f"[{pil_anim_input_idx}:v]format=rgba,setpts=PTS-STARTPTS[pil_anim]"
-        )
+        filters.append(f"[{pil_anim_input_idx}:v]format=rgba,setpts=PTS-STARTPTS[pil_anim]")
         filters.append(
             f"{cur_label}[pil_anim]overlay=x=0:y=0:format=auto:enable='between(t\\,0\\,{pil_anim_duration_sec})'[vout]"
         )
@@ -1160,6 +1100,105 @@ def select_input_video(
         print(f"{RED}[!] Scelta non valida.{RESET}")
 
 
+def _run_overlay_ffmpeg(
+    cmd: list[str],
+    tmp_out_file: Path,
+    total_ms: int,
+    fmt_slug: str,
+    logger: logging.Logger,
+    log_file: Path,
+) -> None:
+    stderr_lines: list[str] = []
+
+    def _drain(pipe):
+        try:
+            for l in iter(pipe.readline, ""):
+                if l:
+                    stderr_lines.append(l.rstrip())
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    proc = None
+    t_err = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
+        if proc.stderr:
+            t_err.start()
+
+        last_ms = 0
+        last_pct = -1
+        inv_total_ms = (100.0 / total_ms) if total_ms > 0 else 0.0
+        _emit_progress(0)
+        with tqdm(
+            total=max(1, total_ms),
+            desc=f"11 | Overlay {fmt_slug}",
+            unit="ms",
+            unit_scale=True,
+            colour="cyan",
+            ncols=78,
+        ) as bar:
+            if proc.stdout:
+                for raw in iter(proc.stdout.readline, ""):
+                    line = raw.strip()
+                    cur_ms = parse_progress_ms(line)
+                    if cur_ms is not None and total_ms > 0:
+                        clamped = min(total_ms, cur_ms)
+                        if clamped > last_ms:
+                            bar.update(clamped - last_ms)
+                            last_ms = clamped
+                            pct = int(round(last_ms * inv_total_ms))
+                            if pct != last_pct:
+                                last_pct = pct
+                                _emit_progress(pct)
+                    elif line == "progress=end" and total_ms > 0 and last_ms < total_ms:
+                        bar.update(total_ms - last_ms)
+                        last_ms = total_ms
+                        if last_pct != 100:
+                            last_pct = 100
+                            _emit_progress(100)
+
+        rc = proc.wait()
+        if t_err is not None:
+            t_err.join(timeout=5.0)
+
+        if rc != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
+            err_msg = " ".join(stderr_lines[-8:]) or f"returncode={rc}"
+            print(
+                f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante overlay con FFmpeg (log: {log_file.name}).{RESET}",
+                file=sys.stderr,
+            )
+            logger.error(f"[{SCRIPT_NAME}] Errore FFmpeg (rc={rc}): {err_msg}")
+            sys.exit(1)
+
+        if last_pct != 100:
+            _emit_progress(100)
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        if t_err is not None and t_err.is_alive():
+            t_err.join(timeout=2.0)
+
+
 def main() -> None:
     enable_ansi_console()
 
@@ -1258,108 +1297,48 @@ def main() -> None:
     runtime_title_font: Path | None = None
     runtime_sub_font: Path | None = None
     runtime_sum_font: Path | None = None
-    proc = None
-    t_err = None
     try:
         runtime_title_font = prepare_runtime_font(raw_title_font, dirs["tmp"], "font_title", pid, logger)
         runtime_sub_font = prepare_runtime_font(raw_sub_font, dirs["tmp"], "font_sub_title", pid, logger)
-        runtime_sum_font = prepare_runtime_font(raw_sum_font, dirs["tmp"], "font_summary", pid, logger) if has_summary else None
+        runtime_sum_font = (
+            prepare_runtime_font(raw_sum_font, dirs["tmp"], "font_summary", pid, logger) if has_summary else None
+        )
         top_font_escaped = escape_drawtext_fontfile(runtime_title_font) if runtime_title_font else None
         sub_font_escaped = escape_drawtext_fontfile(runtime_sub_font) if runtime_sub_font else None
         sum_font_escaped = escape_drawtext_fontfile(runtime_sum_font) if runtime_sum_font else None
 
-        target_w, target_h = (REEL_WIDTH, REEL_HEIGHT) if fmt_slug == "REEL" else (FHD_WIDTH, FHD_HEIGHT)
-        logo_target_w = REEL_LOGO_WIDTH if fmt_slug == "REEL" else FHD_LOGO_WIDTH
-
         vid_meta = probe_media_dimensions(in_video, is_video=True)
         total_ms = vid_meta["duration_ms"]
-        already_norm = is_video_already_normalized(vid_meta, target_w, target_h)
-        logo_h = get_scaled_logo_height(logo_path, logo_target_w) if logo_path else 0
-        text_x = get_text_left_margin(fmt_slug)
-        right_margin = REEL_LOGO_MARGIN_X if fmt_slug == "REEL" else FHD_LOGO_MARGIN_X
 
-        if fmt_slug == "REEL":
-            logo_margin_y = REEL_LOGO_MARGIN_Y
-            logo_w = REEL_LOGO_WIDTH
-            line_h = 3
-            line_gap_top = 10
-            line_gap_sub = 10
-            max_line_w = max(240, target_w - text_x - right_margin - (logo_w + 24 if has_logo else 0))
-            line_w, top_measured_w, sub_measured_w, sum_measured_w = compute_dynamic_line_width(
-                top_text=top_text,
-                dynamic_text=dynamic_text,
-                summary_text=summary_text,
-                top_font_path=runtime_title_font,
-                sub_font_path=runtime_sub_font,
-                sum_font_path=runtime_sum_font,
-                top_fontsize=top_fontsize,
-                sub_fontsize=sub_fontsize,
-                sum_fontsize=sum_fontsize,
-                min_width=240,
-                max_width=max_line_w,
-                extra_padding=16,
-            )
-        else:
-            logo_margin_y = FHD_LOGO_MARGIN_Y
-            logo_w = FHD_LOGO_WIDTH
-            line_h = 4
-            line_gap_top = 8
-            line_gap_sub = 10
-            max_line_w = max(320, target_w - text_x - right_margin - (logo_w + 28 if has_logo else 0))
-            line_w, top_measured_w, sub_measured_w, sum_measured_w = compute_dynamic_line_width(
-                top_text=top_text,
-                dynamic_text=dynamic_text,
-                summary_text=summary_text,
-                top_font_path=runtime_title_font,
-                sub_font_path=runtime_sub_font,
-                sum_font_path=runtime_sum_font,
-                top_fontsize=top_fontsize,
-                sub_fontsize=sub_fontsize,
-                sum_fontsize=sum_fontsize,
-                min_width=320,
-                max_width=max_line_w,
-                extra_padding=20,
-            )
-
-        layout_y = compute_overlay_vertical_layout(
+        geom = _compute_overlay_geometry(
             fmt_slug=fmt_slug,
-            target_h=target_h,
-            margin_y=logo_margin_y,
+            has_logo=has_logo,
+            has_summary=has_summary,
+            top_text=top_text,
+            dynamic_text=dynamic_text,
+            summary_text=summary_text,
+            top_font_path=runtime_title_font,
+            sub_font_path=runtime_sub_font,
+            sum_font_path=runtime_sum_font,
             top_fontsize=top_fontsize,
             sub_fontsize=sub_fontsize,
             sum_fontsize=sum_fontsize,
-            line_h=line_h,
-            line_gap_top=line_gap_top,
-            line_gap_sub=line_gap_sub,
-            has_summary=has_summary,
         )
-        top_y = layout_y["top_y"]
-        line_y = layout_y["line_y"]
-        sub_y = layout_y["sub_y"]
-        sum_y = layout_y["sum_y"]
+        already_norm = is_video_already_normalized(vid_meta, geom["target_w"], geom["target_h"])
+        logo_h = get_scaled_logo_height(logo_path, geom["logo_w"]) if logo_path else 0
 
-        use_pil_top = (title_effect == "a_blocchi")
-        use_pil_sub = (subtitle_effect == "a_blocchi")
-        use_pil_sum = has_summary and (summary_effect == "a_blocchi")
+        use_pil_top = title_effect == "a_blocchi"
+        use_pil_sub = subtitle_effect == "a_blocchi"
+        use_pil_sum = has_summary and summary_effect == "a_blocchi"
         pil_pattern: Path | None = None
 
         if use_pil_top or use_pil_sub or use_pil_sum:
-            top_block_w = max(180, min(max_line_w, top_measured_w + 28))
-            top_block_h = top_fontsize + 12
-            top_block_y = max(0, top_y - 4)
-
-            sub_block_w = max(200, min(max_line_w, sub_measured_w + 28))
-            sub_block_h = int(round(sub_fontsize * 1.45)) if has_summary else int(round(sub_fontsize * 2.15))
-            sub_block_y = max(0, sub_y - 4)
-
-            sum_block_w = max(180, min(max_line_w, sum_measured_w + 28))
-            sum_block_h = int(round(sum_fontsize * 1.45))
-            sum_block_y = max(0, sum_y - 4)
-
+            max_line_w = geom["max_line_w"]
+            text_x = geom["text_x"]
             pil_pattern = generate_blocks_reveal_sequence(
                 out_frames_dir=pil_frames_dir,
-                width=target_w,
-                height=target_h,
+                width=geom["target_w"],
+                height=geom["target_h"],
                 duration_sec=display_sec,
                 fps=BLOCKS_ANIM_FPS,
                 top_enabled=use_pil_top,
@@ -1367,28 +1346,28 @@ def main() -> None:
                 top_font_path=runtime_title_font,
                 top_fontsize=top_fontsize,
                 top_x=text_x,
-                top_y=top_y,
-                top_block_w=top_block_w,
-                top_block_h=top_block_h,
-                top_block_y=top_block_y,
+                top_y=geom["top_y"],
+                top_block_w=max(180, min(max_line_w, geom["top_w"] + 28)),
+                top_block_h=top_fontsize + 12,
+                top_block_y=max(0, geom["top_y"] - 4),
                 sub_enabled=use_pil_sub,
                 sub_text=dynamic_text,
                 sub_font_path=runtime_sub_font,
                 sub_fontsize=sub_fontsize,
                 sub_x=text_x,
-                sub_y=sub_y,
-                sub_block_w=sub_block_w,
-                sub_block_h=sub_block_h,
-                sub_block_y=sub_block_y,
+                sub_y=geom["sub_y"],
+                sub_block_w=max(200, min(max_line_w, geom["sub_w"] + 28)),
+                sub_block_h=int(round(sub_fontsize * (1.45 if has_summary else 2.15))),
+                sub_block_y=max(0, geom["sub_y"] - 4),
                 sum_enabled=use_pil_sum,
                 sum_text=summary_text,
                 sum_font_path=runtime_sum_font,
                 sum_fontsize=sum_fontsize,
                 sum_x=text_x,
-                sum_y=sum_y,
-                sum_block_w=sum_block_w,
-                sum_block_h=sum_block_h,
-                sum_block_y=sum_block_y,
+                sum_y=geom["sum_y"],
+                sum_block_w=max(180, min(max_line_w, geom["sum_w"] + 28)),
+                sum_block_h=int(round(sum_fontsize * 1.45)),
+                sum_block_y=max(0, geom["sum_y"] - 4),
                 logger=logger,
             )
             if pil_pattern is None:
@@ -1432,10 +1411,7 @@ def main() -> None:
         if pil_pattern:
             cmd.extend(["-framerate", str(BLOCKS_ANIM_FPS), "-i", str(pil_pattern)])
 
-        cmd.extend([
-            "-filter_complex", filter_complex,
-            "-map", v_out_label,
-        ])
+        cmd.extend(["-filter_complex", filter_complex, "-map", v_out_label])
 
         if vid_meta["has_audio"]:
             cmd.extend(["-map", "0:a:0"])
@@ -1464,79 +1440,11 @@ def main() -> None:
             f"preset='{res['preset']}', threads={res['threads']}, out='{out_file.name}')"
         )
 
-        stderr_lines: list[str] = []
-
-        def _drain(pipe):
-            try:
-                for l in iter(pipe.readline, ""):
-                    if l:
-                        stderr_lines.append(l.rstrip())
-            finally:
-                try:
-                    pipe.close()
-                except Exception:
-                    pass
-
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
-        t_err = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True)
-        if proc.stderr:
-            t_err.start()
-
-        last_ms = 0
-        last_pct = -1
-        inv_total_ms = (100.0 / total_ms) if total_ms > 0 else 0.0
-        _emit_progress(0)
-        with tqdm(total=max(1, total_ms), desc=f"11 | Overlay {fmt_slug}", unit="ms", unit_scale=True, colour="cyan", ncols=78) as bar:
-            if proc.stdout:
-                for raw in iter(proc.stdout.readline, ""):
-                    line = raw.strip()
-                    cur_ms = parse_progress_ms(line)
-                    if cur_ms is not None and total_ms > 0:
-                        clamped = min(total_ms, cur_ms)
-                        if clamped > last_ms:
-                            bar.update(clamped - last_ms)
-                            last_ms = clamped
-                            pct = int(round(last_ms * inv_total_ms))
-                            if pct != last_pct:
-                                last_pct = pct
-                                _emit_progress(pct)
-                    elif line == "progress=end" and total_ms > 0 and last_ms < total_ms:
-                        bar.update(total_ms - last_ms)
-                        last_ms = total_ms
-                        if last_pct != 100:
-                            last_pct = 100
-                            _emit_progress(100)
-
-        rc = proc.wait()
-        if t_err is not None:
-            t_err.join(timeout=5.0)
-
-        if rc != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
-            err_msg = " ".join(stderr_lines[-8:]) or f"returncode={rc}"
-            print(f"\n{RED}[X] [{SCRIPT_NAME}] Errore durante overlay con FFmpeg (log: {log_file.name}).{RESET}", file=sys.stderr)
-            logger.error(f"[{SCRIPT_NAME}] Errore FFmpeg (rc={rc}): {err_msg}")
-            sys.exit(1)
-
-        if last_pct != 100:
-            _emit_progress(100)
-
+        _run_overlay_ffmpeg(cmd, tmp_out_file, total_ms, fmt_slug, logger, log_file)
         os.replace(tmp_out_file, out_file)
         size_mb = out_file.stat().st_size / (1024 * 1024)
         logger.info(f"[{SCRIPT_NAME}] Completato con successo: '{out_file}' ({size_mb:.2f} MB)")
     finally:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.kill()
-                proc.wait(timeout=5.0)
-            except Exception:
-                pass
-        if proc is not None and proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except Exception:
-                pass
-        if t_err is not None and t_err.is_alive():
-            t_err.join(timeout=2.0)
         cleanup_temp_paths([tmp_out_file, runtime_title_font, runtime_sub_font, runtime_sum_font, pil_frames_dir], logger)
 
 
