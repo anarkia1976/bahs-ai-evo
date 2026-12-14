@@ -10,8 +10,9 @@ from tqdm import tqdm
 
 from bahs_core import (
     RED,
-    YELLOW,
     RESET,
+    VIDEO_EXTS,
+    YELLOW,
     check_ffmpeg_tools,
     cleanup_temp_paths,
     compute_system_resources,
@@ -95,7 +96,7 @@ def resolve_source_video_with_fallback(
 
 def trova_clip_esistenti(dir_out: Path, tipo_slug: str, fmt_slug: str = SOURCE_CLIP_FORMAT) -> list[Path]:
     return sorted(
-        (p for p in dir_out.glob(f"{tipo_slug}_{fmt_slug}_clip_*.mp4") if p.is_file()),
+        (p for p in dir_out.glob(f"{tipo_slug}_{fmt_slug}_clip_*.mp4") if p.is_file() and p.suffix.lower() in VIDEO_EXTS),
         key=lambda p: p.name,
     )
 
@@ -123,6 +124,71 @@ def chiedi_tempi_taglio(
     before_val = _parse_positive_float(raw_before, default_before, allow_zero=True)
     after_val = _parse_positive_float(raw_after, default_after, allow_zero=False)
     return before_val, after_val
+
+
+def _handle_existing_clips(
+    existing_clips: list[Path],
+    clip_fmt_slug: str,
+    auto: bool,
+    logger: logging.Logger,
+) -> str:
+    """Ritorna 'proceed' oppure 'stop'."""
+    if not existing_clips:
+        return "proceed"
+
+    logger.warning(f"[{SCRIPT_NAME}] Trovate {len(existing_clips)} clip {clip_fmt_slug} già esistenti in OUT.")
+    if auto:
+        logger.info(f"[{SCRIPT_NAME}] Modalità AUTO: clip {clip_fmt_slug} esistenti mantenute, step saltato.")
+        _emit_progress(100)
+        return "stop"
+
+    print(
+        f"\n{YELLOW}[!] ATTENZIONE: Trovate {len(existing_clips)} clip {clip_fmt_slug} già presenti in 'OUT/'.{RESET}",
+        flush=True,
+    )
+    print("   1. Sovrascrivi e rigenera tutte le clip")
+    print("   2. Salta (mantieni clip esistenti)")
+    print("   3. Interrompi script")
+    while True:
+        sc = input("👉 Scelta [INVIO = 2 Salta]: ").strip()
+        if sc in ("", "2"):
+            logger.info(f"[{SCRIPT_NAME}] Scelta utente: mantieni {len(existing_clips)} clip esistenti.")
+            _emit_progress(100)
+            return "stop"
+        if sc == "1":
+            logger.info(
+                f"[{SCRIPT_NAME}] Scelta utente: rigenerazione clip (rimozione {len(existing_clips)} clip precedenti)."
+            )
+            for old_clip in existing_clips:
+                old_clip.unlink(missing_ok=True)
+            return "proceed"
+        if sc == "3":
+            print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}", flush=True)
+            logger.info(f"[{SCRIPT_NAME}] Interrotto dall'utente.")
+            return "stop"
+        print(f"{RED}[!] Scelta non valida.{RESET}", flush=True)
+
+
+def _parse_and_filter_timestamps(
+    basket_times: list[str],
+    vid_dur: float | None,
+    logger: logging.Logger,
+) -> list[tuple[str, float]]:
+    parsed_items: list[tuple[str, float]] = []
+    for ts in basket_times:
+        sec = parse_time_to_seconds(ts)
+        if sec is not None:
+            parsed_items.append((ts, sec))
+
+    if vid_dur is not None:
+        filtered_items = [(ts, sec) for ts, sec in parsed_items if sec <= vid_dur]
+        if len(filtered_items) != len(parsed_items):
+            logger.warning(
+                f"[{SCRIPT_NAME}] Scartati {len(parsed_items) - len(filtered_items)} timestamp "
+                f"oltre durata video ({vid_dur:.2f}s)."
+            )
+        return filtered_items
+    return parsed_items
 
 
 def extract_clip(
@@ -181,7 +247,9 @@ def extract_clip(
             )
             return True, ""
         err_detail = proc.stderr.strip() or f"returncode={proc.returncode}"
-        logger.error(f"[{SCRIPT_NAME}] Errore taglio clip '{out_clip.name}' (ts={timestamp}, rc={proc.returncode}): {err_detail}")
+        logger.error(
+            f"[{SCRIPT_NAME}] Errore taglio clip '{out_clip.name}' (ts={timestamp}, rc={proc.returncode}): {err_detail}"
+        )
         return False, f"{out_clip.name}: {err_detail}"
     finally:
         cleanup_temp_paths([tmp_clip], logger)
@@ -292,32 +360,8 @@ def main() -> None:
         sys.exit(1)
 
     existing_clips = trova_clip_esistenti(dirs["out"], tipo_slug, clip_fmt_slug)
-    if existing_clips:
-        logger.warning(f"[{SCRIPT_NAME}] Trovate {len(existing_clips)} clip {clip_fmt_slug} già esistenti in OUT.")
-        if args.auto:
-            logger.info(f"[{SCRIPT_NAME}] Modalità AUTO: clip {clip_fmt_slug} esistenti mantenute, step saltato.")
-            _emit_progress(100)
-            return
-        print(f"\n{YELLOW}[!] ATTENZIONE: Trovate {len(existing_clips)} clip {clip_fmt_slug} già presenti in 'OUT/'.{RESET}", flush=True)
-        print("   1. Sovrascrivi e rigenera tutte le clip")
-        print("   2. Salta (mantieni clip esistenti)")
-        print("   3. Interrompi script")
-        while True:
-            sc = input("👉 Scelta [INVIO = 2 Salta]: ").strip()
-            if sc in ("", "2"):
-                logger.info(f"[{SCRIPT_NAME}] Scelta utente: mantieni {len(existing_clips)} clip esistenti.")
-                _emit_progress(100)
-                return
-            if sc == "1":
-                logger.info(f"[{SCRIPT_NAME}] Scelta utente: rigenerazione clip (rimozione {len(existing_clips)} clip precedenti).")
-                for old_clip in existing_clips:
-                    old_clip.unlink(missing_ok=True)
-                break
-            if sc == "3":
-                print(f"{YELLOW}[!] [{SCRIPT_NAME}] Elaborazione interrotta dall'utente.{RESET}", flush=True)
-                logger.info(f"[{SCRIPT_NAME}] Interrotto dall'utente.")
-                return
-            print(f"{RED}[!] Scelta non valida.{RESET}", flush=True)
+    if _handle_existing_clips(existing_clips, clip_fmt_slug, args.auto, logger) == "stop":
+        return
 
     default_v = resolve_source_video_with_fallback(dirs["out"], tipo_slug, requested_fmt_slug)
     if args.auto:
@@ -334,26 +378,27 @@ def main() -> None:
 
     basket_times, ts_source_path = load_timestamps_with_fallback(dirs["out"], tipo_slug, requested_fmt_slug)
     if not basket_times:
-        print(f"\n{RED}[X] [{SCRIPT_NAME}] Nessun timestamp valido trovato in 'OUT/' ({tipo_slug}_timestamps.txt o timestamps.txt).{RESET}", file=sys.stderr, flush=True)
+        print(
+            f"\n{RED}[X] [{SCRIPT_NAME}] Nessun timestamp valido trovato in 'OUT/' ({tipo_slug}_timestamps.txt o timestamps.txt).{RESET}",
+            file=sys.stderr,
+            flush=True,
+        )
         logger.error(f"[{SCRIPT_NAME}] Timestamp mancanti o non validi in '{dirs['out']}'.")
         sys.exit(1)
 
-    parsed_items: list[tuple[str, float]] = []
-    for ts in basket_times:
-        sec = parse_time_to_seconds(ts)
-        if sec is not None:
-            parsed_items.append((ts, sec))
-
     vid_dur = get_video_duration(video_path)
-    logger.info(f"[{SCRIPT_NAME}] Video sorgente='{video_path}' (durata={vid_dur}) | file_ts='{ts_source_path}' (voci={len(parsed_items)})")
-    if vid_dur is not None:
-        filtered_items = [(ts, sec) for ts, sec in parsed_items if sec <= vid_dur]
-        if len(filtered_items) != len(parsed_items):
-            logger.warning(f"[{SCRIPT_NAME}] Scartati {len(parsed_items) - len(filtered_items)} timestamp oltre durata video ({vid_dur:.2f}s).")
-        parsed_items = filtered_items
+    parsed_items = _parse_and_filter_timestamps(basket_times, vid_dur, logger)
+    logger.info(
+        f"[{SCRIPT_NAME}] Video sorgente='{video_path}' (durata={vid_dur}) | "
+        f"file_ts='{ts_source_path}' (voci={len(parsed_items)})"
+    )
 
     if not parsed_items:
-        print(f"\n{RED}[X] [{SCRIPT_NAME}] Nessun timestamp valido rispetto alla durata del video.{RESET}", file=sys.stderr, flush=True)
+        print(
+            f"\n{RED}[X] [{SCRIPT_NAME}] Nessun timestamp valido rispetto alla durata del video.{RESET}",
+            file=sys.stderr,
+            flush=True,
+        )
         logger.error(f"[{SCRIPT_NAME}] Nessun timestamp valido rispetto alla durata video ({vid_dur}).")
         sys.exit(1)
 
@@ -365,7 +410,8 @@ def main() -> None:
 
     clip_duration = buffer_before + buffer_after
     logger.info(
-        f"[{SCRIPT_NAME}] Avvio taglio {len(parsed_items)} clip {clip_fmt_slug} (prima={buffer_before}s, dopo={buffer_after}s, tot={clip_duration}s) "
+        f"[{SCRIPT_NAME}] Avvio taglio {len(parsed_items)} clip {clip_fmt_slug} "
+        f"(prima={buffer_before}s, dopo={buffer_after}s, tot={clip_duration}s) "
         f"su {min(res['norm_workers'], max(1, len(parsed_items)))} worker (threads_per_worker={res['threads_per_worker']})."
     )
 
@@ -384,7 +430,11 @@ def main() -> None:
     logger.info(f"[{SCRIPT_NAME}] Completato: ok={ok_cnt}/{len(parsed_items)}, err={err_cnt}")
 
     if err_cnt > 0:
-        print(f"\n{RED}[X] [{SCRIPT_NAME}] Errori durante il taglio di {err_cnt}/{len(parsed_items)} clip (log: {log_file.name}):{RESET}", file=sys.stderr, flush=True)
+        print(
+            f"\n{RED}[X] [{SCRIPT_NAME}] Errori durante il taglio di {err_cnt}/{len(parsed_items)} clip (log: {log_file.name}):{RESET}",
+            file=sys.stderr,
+            flush=True,
+        )
         for e in errors_list[:5]:
             print(f"{RED}   • {e}{RESET}", file=sys.stderr, flush=True)
 
