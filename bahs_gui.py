@@ -1,7 +1,6 @@
 import os
 import re
 import sys
-import json
 import math
 import queue
 import shutil
@@ -47,6 +46,15 @@ from bahs_core import (
     sanitize_slug,
     setup_step_logger,
 )
+from bahs_gui_preview import (
+    CYCLE_PREVIEW_POOL,
+    TRANSITION_CHOICES,
+    WIKI_XFADE_CHOICES,
+    TransitionPreviewBox,
+    blend_hex,
+    hex_to_rgb,
+)
+from bahs_gui_settings import SettingsManager, build_setting_specs
 
 DEFAULT_ICON_PACK = "lucide"
 ICON_STYLE_CHOICES = ["Lineare", "Pieno", "Basket"]
@@ -118,75 +126,6 @@ TEMP_VIDEO_PATTERNS = (
     "font_summary_*",
 )
 
-WIKI_XFADE_CHOICES: list[str] = [
-    "fade",
-    "fadeblack",
-    "fadewhite",
-    "fadegrays",
-    "dissolve",
-    "pixelize",
-    "slideleft",
-    "slideright",
-    "slideup",
-    "slidedown",
-    "wipeleft",
-    "wiperight",
-    "wipeup",
-    "wipedown",
-    "wipetl",
-    "wipetr",
-    "wipebl",
-    "wipebr",
-    "smoothleft",
-    "smoothright",
-    "smoothup",
-    "smoothdown",
-    "circlecrop",
-    "rectcrop",
-    "circleopen",
-    "circleclose",
-    "horzopen",
-    "horzclose",
-    "vertopen",
-    "vertclose",
-    "diagtl",
-    "diagtr",
-    "diagbl",
-    "diagbr",
-    "hlslice",
-    "hrslice",
-    "vuslice",
-    "vdslice",
-    "squeezeh",
-    "squeezev",
-    "radial",
-    "distance",
-    "hblur",
-    "coverleft",
-    "coverright",
-    "coverup",
-    "coverdown",
-    "revealleft",
-    "revealright",
-    "revealup",
-    "revealdown",
-    "zoomin",
-]
-
-TRANSITION_CHOICES: list[str] = WIKI_XFADE_CHOICES + [
-    "cycle_mix",
-    "basket_flash",
-]
-
-CYCLE_PREVIEW_POOL: list[str] = [
-    "slideleft",
-    "wipeleft",
-    "smoothleft",
-    "slideright",
-    "circleopen",
-    "dissolve",
-]
-
 ALL_STEP_SCRIPTS = [
     ("02_BAHS_merge-originals-ALL.py", "02", "#3b82f6", "Merge Originali", "Unisci i file video in IN/ in un unico flusso", False),
     ("03_BAHS_identify-timestamps-ALL.py", "03", "#f59e0b", "Identifica Timestamp", "Segna dal vivo i momenti canestro/azione", True),
@@ -207,310 +146,11 @@ STATUS_STYLES = {
 BaseWindow = ttk.Window if HAS_TTKB else tk.Tk
 
 
-def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
-    h = hex_color.lstrip("#")
-    if len(h) != 6:
-        return (100, 116, 139)
-    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-
-
-def _blend_hex(c1: str, c2: str, t: float) -> str:
-    t = max(0.0, min(1.0, t))
-    r1, g1, b1 = _hex_to_rgb(c1)
-    r2, g2, b2 = _hex_to_rgb(c2)
-    r = int(r1 + (r2 - r1) * t)
-    g = int(g1 + (g2 - g1) * t)
-    b = int(b1 + (b2 - b1) * t)
-    return f"#{r:02x}{g:02x}{b:02x}"
-
-
 def _apply_icon_style_color(base_color: str, style_name: str) -> str:
     style = (style_name or "Lineare").strip().lower()
     if style == "basket":
-        return _blend_hex(base_color, "#f97316", 0.55)
+        return blend_hex(base_color, "#f97316", 0.55)
     return base_color
-
-
-class TransitionPreviewBox(ttk.Frame):
-    """Riquadro compatto in stile wiki Xfade che fa ciclare l'esempio della transizione scelta."""
-
-    def __init__(
-        self,
-        parent,
-        transition_var: tk.StringVar,
-        flash_var: tk.BooleanVar | None = None,
-        width: int = 136,
-        height: int = 76,
-    ):
-        super().__init__(parent)
-        self.transition_var = transition_var
-        self.flash_var = flash_var
-        self.w = width
-        self.h = height
-        self._phase = 0.0
-        self._after_id: str | None = None
-        self._photo: ImageTk.PhotoImage | None = None
-        self._base_pair: tuple[Image.Image, Image.Image] | None = None
-        self._last_eff: str | None = None
-        self._last_flash: bool | None = None
-        self._last_step_bucket: int | None = None
-        self._last_rendered: Image.Image | None = None
-
-        border_col = "#3e444a" if HAS_TTKB else "#94a3b8"
-        bg_col = "#0f172a" if HAS_TTKB else "#1e293b"
-
-        parent_bg = "#22252a" if HAS_TTKB else parent.cget("background")
-        try:
-            parent_bg = parent.winfo_toplevel()._get_panel_bg(parent)
-        except Exception:
-            pass
-
-        self.canvas = tk.Canvas(
-            self,
-            width=self.w,
-            height=self.h,
-            bg=bg_col,
-            highlightthickness=1,
-            highlightbackground=border_col,
-            bd=0,
-        )
-        self.canvas.pack()
-
-        self.caption_lbl = tk.Label(
-            self,
-            text="",
-            font=("Segoe UI", 7, "bold"),
-            fg="#94a3b8" if HAS_TTKB else "#475569",
-            bg=parent_bg,
-        )
-        self.caption_lbl.pack(pady=(2, 0))
-
-        self.transition_var.trace_add("write", lambda *_: self._reset_loop())
-        if self.flash_var is not None:
-            self.flash_var.trace_add("write", lambda *_: self._reset_loop())
-
-        self.bind("<Destroy>", self._on_destroy)
-        self._tick()
-
-    def _reset_loop(self) -> None:
-        self._phase = 0.0
-        self._last_eff = None
-        self._last_flash = None
-        self._last_step_bucket = None
-
-    def _on_destroy(self, _event=None) -> None:
-        if self._after_id is not None:
-            try:
-                self.after_cancel(self._after_id)
-            except Exception:
-                pass
-            self._after_id = None
-
-    def _make_clip_frames(self) -> tuple[Image.Image, Image.Image]:
-        if self._base_pair is not None:
-            return self._base_pair
-
-        img_a = Image.new("RGB", (self.w, self.h), (30, 64, 175))
-        img_b = Image.new("RGB", (self.w, self.h), (194, 65, 12))
-
-        da = ImageDraw.Draw(img_a)
-        db = ImageDraw.Draw(img_b)
-
-        for x in range(16, self.w, 24):
-            da.line([(x, 0), (x, self.h)], fill=(59, 130, 246), width=1)
-            db.line([(x, 0), (x, self.h)], fill=(251, 146, 60), width=1)
-        for y in range(16, self.h, 20):
-            da.line([(0, y), (self.w, y)], fill=(59, 130, 246), width=1)
-            db.line([(0, y), (self.w, y)], fill=(251, 146, 60), width=1)
-
-        da.rectangle([6, 6, 54, 22], fill=(15, 23, 42))
-        da.text((11, 9), "CLIP A", fill=(147, 197, 253))
-
-        db.rectangle([self.w - 54, 6, self.w - 6, 22], fill=(15, 23, 42))
-        db.text((self.w - 49, 9), "CLIP B", fill=(254, 215, 170))
-        self._base_pair = (img_a, img_b)
-        return self._base_pair
-
-    def _render_transition(self, eff: str, p: float, flash_on: bool) -> Image.Image:
-        img_a, img_b = self._make_clip_frames()
-        p = max(0.0, min(1.0, p))
-        eff = (eff or "fade").lower()
-
-        if eff in ("fade", "dissolve"):
-            out = Image.blend(img_a, img_b, p)
-        elif eff == "fadeblack":
-            black = Image.new("RGB", (self.w, self.h), (0, 0, 0))
-            out = Image.blend(img_a, black, min(1.0, p * 2.0)) if p < 0.5 else Image.blend(black, img_b, min(1.0, (p - 0.5) * 2.0))
-        elif eff == "fadewhite":
-            white = Image.new("RGB", (self.w, self.h), (255, 255, 255))
-            out = Image.blend(img_a, white, min(1.0, p * 2.0)) if p < 0.5 else Image.blend(white, img_b, min(1.0, (p - 0.5) * 2.0))
-        elif eff == "fadegrays":
-            gray = Image.new("RGB", (self.w, self.h), (128, 128, 128))
-            out = Image.blend(img_a, gray, min(1.0, p * 2.0)) if p < 0.5 else Image.blend(gray, img_b, min(1.0, (p - 0.5) * 2.0))
-        elif eff == "pixelize":
-            blk = max(2, int(2 + 18 * math.sin(p * math.pi)))
-            small_a = img_a.resize((max(1, self.w // blk), max(1, self.h // blk)), Image.Resampling.NEAREST).resize((self.w, self.h), Image.Resampling.NEAREST)
-            small_b = img_b.resize((max(1, self.w // blk), max(1, self.h // blk)), Image.Resampling.NEAREST).resize((self.w, self.h), Image.Resampling.NEAREST)
-            out = Image.blend(small_a, small_b, p)
-        elif eff in ("slideleft", "coverleft", "revealleft", "smoothleft"):
-            out = img_a.copy()
-            dx = int(self.w * p)
-            if eff == "revealleft":
-                out.paste(img_b.crop((0, 0, dx, self.h)), (0, 0))
-            else:
-                out.paste(img_b.crop((0, 0, dx, self.h)), (self.w - dx, 0))
-        elif eff in ("slideright", "coverright", "revealright", "smoothright"):
-            out = img_a.copy()
-            dx = int(self.w * p)
-            if eff == "revealright":
-                out.paste(img_b.crop((self.w - dx, 0, self.w, self.h)), (self.w - dx, 0))
-            else:
-                out.paste(img_b.crop((0, 0, dx, self.h)), (0, 0))
-        elif eff in ("slideup", "coverup", "revealup", "smoothup"):
-            out = img_a.copy()
-            dy = int(self.h * p)
-            if eff == "revealup":
-                out.paste(img_b.crop((0, 0, self.w, dy)), (0, 0))
-            else:
-                out.paste(img_b.crop((0, 0, self.w, dy)), (0, self.h - dy))
-        elif eff in ("slidedown", "coverdown", "revealdown", "smoothdown"):
-            out = img_a.copy()
-            dy = int(self.h * p)
-            if eff == "revealdown":
-                out.paste(img_b.crop((0, self.h - dy, self.w, self.h)), (0, self.h - dy))
-            else:
-                out.paste(img_b.crop((0, 0, self.w, dy)), (0, 0))
-        elif eff.startswith("wipe"):
-            out = img_a.copy()
-            if "left" in eff:
-                cut = int(self.w * p)
-                out.paste(img_b.crop((self.w - cut, 0, self.w, self.h)), (self.w - cut, 0))
-            elif "right" in eff:
-                cut = int(self.w * p)
-                out.paste(img_b.crop((0, 0, cut, self.h)), (0, 0))
-            elif "up" in eff:
-                cut = int(self.h * p)
-                out.paste(img_b.crop((0, self.h - cut, self.w, self.h)), (0, self.h - cut))
-            elif "down" in eff:
-                cut = int(self.h * p)
-                out.paste(img_b.crop((0, 0, self.w, cut)), (0, 0))
-            else:
-                mask = Image.new("L", (self.w, self.h), 0)
-                poly = [(0, 0), (int(self.w * p * 1.5), 0), (0, int(self.h * p * 1.5))]
-                ImageDraw.Draw(mask).polygon(poly, fill=255)
-                out = Image.composite(img_b, img_a, mask)
-        elif eff in ("circleopen", "circleclose", "circlecrop", "radial"):
-            mask = Image.new("L", (self.w, self.h), 0)
-            max_r = math.hypot(self.w, self.h) * 0.55
-            factor = (1.0 - p) if eff == "circleclose" else p
-            r = max(1, int(max_r * factor))
-            cx, cy = self.w // 2, self.h // 2
-            ImageDraw.Draw(mask).ellipse((cx - r, cy - r, cx + r, cy + r), fill=255)
-            out = Image.composite(img_b, img_a, mask)
-        elif eff == "rectcrop":
-            mask = Image.new("L", (self.w, self.h), 0)
-            rw = max(2, int(self.w * p))
-            rh = max(2, int(self.h * p))
-            x0 = (self.w - rw) // 2
-            y0 = (self.h - rh) // 2
-            ImageDraw.Draw(mask).rectangle((x0, y0, x0 + rw, y0 + rh), fill=255)
-            out = Image.composite(img_b, img_a, mask)
-        elif eff in ("horzopen", "horzclose"):
-            mask = Image.new("L", (self.w, self.h), 0)
-            factor = (1.0 - p) if eff == "horzclose" else p
-            rw = max(2, int(self.w * factor))
-            x0 = (self.w - rw) // 2
-            ImageDraw.Draw(mask).rectangle((x0, 0, x0 + rw, self.h), fill=255)
-            out = Image.composite(img_b, img_a, mask)
-        elif eff in ("vertopen", "vertclose"):
-            mask = Image.new("L", (self.w, self.h), 0)
-            factor = (1.0 - p) if eff == "vertclose" else p
-            rh = max(2, int(self.h * factor))
-            y0 = (self.h - rh) // 2
-            ImageDraw.Draw(mask).rectangle((0, y0, self.w, y0 + rh), fill=255)
-            out = Image.composite(img_b, img_a, mask)
-        elif eff == "zoomin":
-            zw = max(8, int(self.w * (1.0 - 0.45 * p)))
-            zh = max(8, int(self.h * (1.0 - 0.45 * p)))
-            x0 = (self.w - zw) // 2
-            y0 = (self.h - zh) // 2
-            zoomed = img_a.crop((x0, y0, x0 + zw, y0 + zh)).resize((self.w, self.h), Image.Resampling.BILINEAR)
-            out = Image.blend(zoomed, img_b, p)
-        elif eff in ("hlslice", "hrslice", "vuslice", "vdslice"):
-            out = img_a.copy()
-            slices = 6
-            if eff in ("hlslice", "hrslice"):
-                sh = max(1, self.h // slices)
-                for s in range(slices):
-                    y0 = s * sh
-                    y1 = self.h if s == slices - 1 else (s + 1) * sh
-                    w_seg = int(self.w * p)
-                    if eff == "hlslice":
-                        out.paste(img_b.crop((self.w - w_seg, y0, self.w, y1)), (self.w - w_seg, y0))
-                    else:
-                        out.paste(img_b.crop((0, y0, w_seg, y1)), (0, y0))
-            else:
-                sw = max(1, self.w // slices)
-                for s in range(slices):
-                    x0 = s * sw
-                    x1 = self.w if s == slices - 1 else (s + 1) * sw
-                    h_seg = int(self.h * p)
-                    if eff == "vuslice":
-                        out.paste(img_b.crop((x0, self.h - h_seg, x1, self.h)), (x0, self.h - h_seg))
-                    else:
-                        out.paste(img_b.crop((x0, 0, x1, h_seg)), (x0, 0))
-        else:
-            out = Image.blend(img_a, img_b, p)
-
-        if flash_on and p > 0.78:
-            flash_strength = (p - 0.78) / 0.22
-            white = Image.new("RGB", (self.w, self.h), (255, 255, 255))
-            out = Image.blend(out, white, min(0.85, flash_strength * 0.85))
-
-        return out
-
-    def _tick(self) -> None:
-        raw = (self.transition_var.get() or "fade").strip().lower()
-        flash_on = bool(self.flash_var.get()) if self.flash_var is not None else False
-
-        cycle_pos = self._phase % 1.35
-        prog = cycle_pos if cycle_pos <= 1.0 else 1.0
-        step_bucket = int(round(prog * 24.0))
-
-        if raw == "cycle_mix":
-            pool_idx = int(self._phase // 1.35) % len(CYCLE_PREVIEW_POOL)
-            eff = CYCLE_PREVIEW_POOL[pool_idx]
-            cap_text = f"cycle_mix · {eff}"
-        elif raw == "basket_flash":
-            eff = "fade"
-            flash_on = True
-            cap_text = "basket_flash (loop)"
-        else:
-            eff = raw
-            cap_text = f"{raw} (loop)"
-
-        if HAS_PIL:
-            if (
-                self._last_rendered is None
-                or eff != self._last_eff
-                or flash_on != self._last_flash
-                or step_bucket != self._last_step_bucket
-            ):
-                self._last_rendered = self._render_transition(eff, step_bucket / 24.0, flash_on)
-                self._photo = ImageTk.PhotoImage(self._last_rendered)
-                self._last_eff = eff
-                self._last_flash = flash_on
-                self._last_step_bucket = step_bucket
-                self.canvas.delete("all")
-                self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
-        else:
-            self.canvas.delete("all")
-            self.canvas.create_rectangle(0, 0, int(self.w * (1.0 - prog)), self.h, fill="#1e40af", outline="")
-            self.canvas.create_rectangle(int(self.w * (1.0 - prog)), 0, self.w, self.h, fill="#c2410c", outline="")
-
-        self.caption_lbl.configure(text=cap_text)
-        self._phase += 0.045
-        self._after_id = self.after(55, self._tick)
 
 
 class BahsGuiApp(BaseWindow):
@@ -585,6 +225,27 @@ class BahsGuiApp(BaseWindow):
         self._asset_tab_font_sum_img: tk.PhotoImage | None = None
         self._last_normal_geometry: str = "1180x880"
 
+        self.settings_mgr = SettingsManager(
+            specs=build_setting_specs(
+                default_top_text=DEFAULT_TOP_TEXT,
+                default_sub_text=DEFAULT_SUB_TEXT,
+                default_summary_text=DEFAULT_SUMMARY_TEXT,
+                default_format=DEFAULT_FORMAT,
+                default_yolo_model=DEFAULT_YOLO_MODEL,
+                default_line_color_label=DEFAULT_LINE_COLOR_LABEL,
+                default_title_effect_label=DEFAULT_TITLE_EFFECT_LABEL,
+                default_subtitle_effect_label=DEFAULT_SUBTITLE_EFFECT_LABEL,
+                default_summary_effect_label=DEFAULT_SUMMARY_EFFECT_LABEL,
+                sanitize_yolo_model=_sanitize_yolo_model_choice,
+                transition_choices=TRANSITION_CHOICES,
+                line_color_choices=LINE_COLOR_CHOICES,
+                text_effect_labels=TEXT_EFFECT_LABELS,
+                font_size_choices=FONT_SIZE_CHOICES,
+                icon_style_choices=ICON_STYLE_CHOICES,
+            ),
+            fallback_root=Path(__file__).resolve().parent,
+        )
+
         self._load_settings()
         self.bind("<Configure>", self._on_window_configure)
         self.protocol("WM_DELETE_WINDOW", self._on_close_save_settings)
@@ -651,67 +312,6 @@ class BahsGuiApp(BaseWindow):
             except Exception:
                 pass
 
-    def _settings_file_path(self) -> Path:
-        root_str = self.base_dir_var.get().strip() if hasattr(self, "base_dir_var") else ""
-        root = Path(root_str or Path(__file__).resolve().parent).resolve()
-        return root / "EXTRA" / "gui_settings.json"
-
-    def _collect_settings_dict(self) -> dict:
-        try:
-            win_state = self.state()
-        except Exception:
-            win_state = "normal"
-
-        if win_state == "normal":
-            try:
-                self._last_normal_geometry = self.geometry()
-            except Exception:
-                pass
-
-        return {
-            "base_dir": self.base_dir_var.get().strip(),
-            "window_geometry": self._last_normal_geometry,
-            "window_state": win_state,
-            "tipo": self.tipo_var.get(),
-            "sottotitolo": self.sottotitolo_var.get(),
-            "sommario": self.sommario_var.get(),
-            "formato": self.formato_var.get(),
-            "ts_speed": self.ts_speed_var.get(),
-            "before": self.before_var.get(),
-            "after": self.after_var.get(),
-            "model": _sanitize_yolo_model_choice(self.model_var.get()),
-            "device": self.device_var.get(),
-            "conf": self.conf_var.get(),
-            "alpha": self.alpha_var.get(),
-            "gap": self.gap_var.get(),
-            "imgsz": self.imgsz_var.get(),
-            "verbose_logs": bool(self.verbose_logs_var.get()),
-            "transition": self.transition_var.get(),
-            "flash": bool(self.flash_var.get()),
-            "no_fade": bool(self.no_fade_var.get()),
-            "duration": self.duration_var.get(),
-            "line_color": self.line_color_var.get(),
-            "title_effect": self.title_effect_var.get(),
-            "subtitle_effect": self.subtitle_effect_var.get(),
-            "summary_effect": self.summary_effect_var.get(),
-            "fhd_title_fontsize": self.fhd_title_fontsize_var.get(),
-            "fhd_subtitle_fontsize": self.fhd_subtitle_fontsize_var.get(),
-            "fhd_summary_fontsize": self.fhd_summary_fontsize_var.get(),
-            "reel_title_fontsize": self.reel_title_fontsize_var.get(),
-            "reel_subtitle_fontsize": self.reel_subtitle_fontsize_var.get(),
-            "reel_summary_fontsize": self.reel_summary_fontsize_var.get(),
-            "icon_style": self.icon_style_var.get(),
-        }
-
-    def _save_settings(self) -> None:
-        try:
-            cfg_path = self._settings_file_path()
-            cfg_path.parent.mkdir(parents=True, exist_ok=True)
-            data = self._collect_settings_dict()
-            cfg_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        except Exception as exc:
-            self._append_log(f"[GUI][WARN] Impossibile salvare impostazioni: {exc}\n")
-
     def _apply_saved_window_geometry(self, geom: str, win_state: str = "normal") -> None:
         if not geom:
             return
@@ -746,105 +346,31 @@ class BahsGuiApp(BaseWindow):
         except Exception:
             pass
 
-    def _parse_saved_fontsize(self, raw_val: object) -> str | None:
-        val = str(raw_val).strip()
-        if val in FONT_SIZE_CHOICES or (val.isdigit() and 12 <= int(val) <= 240):
-            return val
-        return None
-
     def _load_settings(self) -> None:
-        cfg_path = self._settings_file_path()
-        if not cfg_path.is_file():
-            return
+        self.settings_mgr.load(
+            self,
+            apply_geometry=self._apply_saved_window_geometry,
+            on_warning=self._append_log,
+        )
+
+    def _save_settings(self) -> None:
         try:
-            data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                return
+            win_state = self.state()
+        except Exception:
+            win_state = "normal"
 
-            if "base_dir" in data and data["base_dir"]:
-                self.base_dir_var.set(str(data["base_dir"]))
-            if "window_geometry" in data and data["window_geometry"]:
-                self._apply_saved_window_geometry(
-                    str(data["window_geometry"]),
-                    str(data.get("window_state", "normal")),
-                )
-            if "tipo" in data:
-                saved_tipo = str(data["tipo"]).strip().upper()
-                if saved_tipo in ("HIGHLIGHTS", "GAMEDAY", "FRIENDLY MATCH"):
-                    self.tipo_var.set(saved_tipo)
-                else:
-                    self.tipo_var.set(DEFAULT_TOP_TEXT)
-            if "sottotitolo" in data:
-                self.sottotitolo_var.set(str(data["sottotitolo"]))
-            if "sommario" in data:
-                self.sommario_var.set(str(data["sommario"]))
-            if "formato" in data:
-                self.formato_var.set(str(data["formato"]))
-            if "ts_speed" in data:
-                self.ts_speed_var.set(str(data["ts_speed"]))
-            if "before" in data:
-                self.before_var.set(str(data["before"]))
-            if "after" in data:
-                self.after_var.set(str(data["after"]))
-            if "model" in data:
-                self.model_var.set(_sanitize_yolo_model_choice(data["model"]))
-            if "device" in data:
-                self.device_var.set(str(data["device"]))
-            if "conf" in data:
-                self.conf_var.set(str(data["conf"]))
-            if "alpha" in data:
-                self.alpha_var.set(str(data["alpha"]))
-            if "gap" in data:
-                self.gap_var.set(str(data["gap"]))
-            if "imgsz" in data:
-                self.imgsz_var.set(str(data["imgsz"]))
-            if "verbose_logs" in data:
-                self.verbose_logs_var.set(bool(data["verbose_logs"]))
-            if "transition" in data and str(data["transition"]) in TRANSITION_CHOICES:
-                self.transition_var.set(str(data["transition"]))
-            if "flash" in data:
-                self.flash_var.set(bool(data["flash"]))
-            if "no_fade" in data:
-                self.no_fade_var.set(bool(data["no_fade"]))
-            if "duration" in data:
-                self.duration_var.set(str(data["duration"]))
-            if "line_color" in data and str(data["line_color"]) in LINE_COLOR_CHOICES:
-                self.line_color_var.set(str(data["line_color"]))
-            if "title_effect" in data and str(data["title_effect"]) in TEXT_EFFECT_LABELS:
-                self.title_effect_var.set(str(data["title_effect"]))
-            if "subtitle_effect" in data and str(data["subtitle_effect"]) in TEXT_EFFECT_LABELS:
-                self.subtitle_effect_var.set(str(data["subtitle_effect"]))
-            if "summary_effect" in data and str(data["summary_effect"]) in TEXT_EFFECT_LABELS:
-                self.summary_effect_var.set(str(data["summary_effect"]))
+        if win_state == "normal":
+            try:
+                self._last_normal_geometry = self.geometry()
+            except Exception:
+                pass
 
-            legacy_top_fs = self._parse_saved_fontsize(data.get("title_fontsize"))
-            legacy_sub_fs = self._parse_saved_fontsize(data.get("subtitle_fontsize"))
-            legacy_sum_fs = self._parse_saved_fontsize(data.get("summary_fontsize"))
-
-            fhd_top = self._parse_saved_fontsize(data.get("fhd_title_fontsize")) or legacy_top_fs
-            fhd_sub = self._parse_saved_fontsize(data.get("fhd_subtitle_fontsize")) or legacy_sub_fs
-            fhd_sum = self._parse_saved_fontsize(data.get("fhd_summary_fontsize")) or legacy_sum_fs
-            reel_top = self._parse_saved_fontsize(data.get("reel_title_fontsize")) or legacy_top_fs
-            reel_sub = self._parse_saved_fontsize(data.get("reel_subtitle_fontsize")) or legacy_sub_fs
-            reel_sum = self._parse_saved_fontsize(data.get("reel_summary_fontsize")) or legacy_sum_fs
-
-            if fhd_top is not None:
-                self.fhd_title_fontsize_var.set(fhd_top)
-            if fhd_sub is not None:
-                self.fhd_subtitle_fontsize_var.set(fhd_sub)
-            if fhd_sum is not None:
-                self.fhd_summary_fontsize_var.set(fhd_sum)
-            if reel_top is not None:
-                self.reel_title_fontsize_var.set(reel_top)
-            if reel_sub is not None:
-                self.reel_subtitle_fontsize_var.set(reel_sub)
-            if reel_sum is not None:
-                self.reel_summary_fontsize_var.set(reel_sum)
-
-            if "icon_style" in data and str(data["icon_style"]) in ICON_STYLE_CHOICES:
-                self.icon_style_var.set(str(data["icon_style"]))
-        except Exception as exc:
-            self._append_log(f"[GUI][WARN] Impossibile caricare impostazioni: {exc}\n")
+        self.settings_mgr.save(
+            self,
+            last_normal_geometry=self._last_normal_geometry,
+            win_state=win_state,
+            on_warning=self._append_log,
+        )
 
     def _on_close_save_settings(self) -> None:
         base_dir = Path(self.base_dir_var.get().strip() or ".").resolve()
@@ -876,8 +402,8 @@ class BahsGuiApp(BaseWindow):
         draw = ImageDraw.Draw(img)
 
         styled_hex = _apply_icon_style_color(color, style)
-        rgba = _hex_to_rgb(styled_hex) + (255,)
-        cut_rgba = _hex_to_rgb("#181b20" if HAS_TTKB else "#ffffff") + (255,)
+        rgba = hex_to_rgb(styled_hex) + (255,)
+        cut_rgba = hex_to_rgb("#181b20" if HAS_TTKB else "#ffffff") + (255,)
         stroke_w = max(4, round(canvas_px * 0.085))
         pad = canvas_px * 0.14
 
@@ -1121,7 +647,6 @@ class BahsGuiApp(BaseWindow):
         return img
 
     def _on_icon_style_changed(self, _event=None) -> None:
-        self._icon_cache.clear()
         for btn, icon_name, icon_color, icon_size in self._icon_buttons:
             try:
                 if btn.winfo_exists():
@@ -1146,7 +671,6 @@ class BahsGuiApp(BaseWindow):
         r = (canvas_sz - 2 * pad) / 2.0
         line_w = max(8, int(canvas_sz * 0.044))
 
-        # Alone splendente attorno al pallone
         for step in range(6, 0, -1):
             expand = step * (canvas_sz * 0.012)
             glow_alpha = int(14 * (7 - step))
@@ -1155,13 +679,11 @@ class BahsGuiApp(BaseWindow):
                 fill=(251, 146, 60, glow_alpha),
             )
 
-        # Sfera base arancio intenso
         draw.ellipse(
             [pad, pad, canvas_sz - pad, canvas_sz - pad],
             fill=(234, 88, 12, 255),
         )
 
-        # Sfumatura sferica brillante e riflesso lucido
         layers = [
             (0.95, -0.04, -0.04, (249, 115, 22, 255)),
             (0.80, -0.10, -0.10, (251, 146, 60, 255)),
@@ -1175,7 +697,6 @@ class BahsGuiApp(BaseWindow):
             lcy = cy + r * dy_ratio
             draw.ellipse([lcx - lr, lcy - lr, lcx + lr, lcy + lr], fill=col)
 
-        # Cuciture scure nette ritagliate dentro la sfera
         seam_layer = Image.new("RGBA", (canvas_sz, canvas_sz), (0, 0, 0, 0))
         seam_draw = ImageDraw.Draw(seam_layer)
         seam_col = (38, 11, 3, 255)
@@ -1200,7 +721,6 @@ class BahsGuiApp(BaseWindow):
         mask_draw.ellipse([pad + 2, pad + 2, canvas_sz - pad - 2, canvas_sz - pad - 2], fill=255)
         img.paste(seam_layer, (0, 0), mask)
 
-        # Anello interno chiaro per effetto rim-light
         rim_inset = pad + max(3, line_w // 2)
         draw.ellipse(
             [rim_inset, rim_inset, canvas_sz - rim_inset, canvas_sz - rim_inset],
@@ -1208,7 +728,6 @@ class BahsGuiApp(BaseWindow):
             width=max(4, line_w // 2),
         )
 
-        # Contorno esterno definito
         draw.ellipse(
             [pad, pad, canvas_sz - pad, canvas_sz - pad],
             outline=(48, 14, 4, 255),
@@ -1346,7 +865,7 @@ class BahsGuiApp(BaseWindow):
         if HAS_PIL:
             try:
                 ball_pil = self._build_basketball_pil_image(62)
-                bg_canvas = Image.new("RGBA", ball_pil.size, _hex_to_rgb(banner_bg) + (255,))
+                bg_canvas = Image.new("RGBA", ball_pil.size, hex_to_rgb(banner_bg) + (255,))
                 comp = Image.alpha_composite(bg_canvas, ball_pil)
                 self._header_ball_img = ImageTk.PhotoImage(comp)
                 ball_lbl = tk.Label(
@@ -1497,8 +1016,8 @@ class BahsGuiApp(BaseWindow):
         off_base = "#1e293b" if HAS_TTKB else "#cbd5e1"
 
         if info["pulse"] and intensity > 0.2:
-            glow_outer = _blend_hex(bg, info["glow"], 0.24 * intensity)
-            glow_mid = _blend_hex(bg, info["glow"], 0.45 * intensity)
+            glow_outer = blend_hex(bg, info["glow"], 0.24 * intensity)
+            glow_mid = blend_hex(bg, info["glow"], 0.45 * intensity)
             r_glow1 = 10.0 + 0.8 * intensity
             r_glow2 = 9.0 + 0.5 * intensity
             self.status_canvas.create_oval(
@@ -1515,9 +1034,9 @@ class BahsGuiApp(BaseWindow):
             fill=bezel_outer, outline=bezel_inner, width=1
         )
 
-        rim_col = _blend_hex(off_base, info["dark"], 0.35 + 0.65 * intensity)
-        mid_col = _blend_hex(off_base, info["core"], 0.25 + 0.75 * intensity)
-        hot_col = _blend_hex(mid_col, info["light"], 0.45 * intensity)
+        rim_col = blend_hex(off_base, info["dark"], 0.35 + 0.65 * intensity)
+        mid_col = blend_hex(off_base, info["core"], 0.25 + 0.75 * intensity)
+        hot_col = blend_hex(mid_col, info["light"], 0.45 * intensity)
 
         self.status_canvas.create_oval(
             cx - 6.7, cy - 6.7, cx + 6.7, cy + 6.7,
@@ -1532,7 +1051,7 @@ class BahsGuiApp(BaseWindow):
             fill=hot_col, outline=""
         )
 
-        spec_col = _blend_hex(hot_col, "#ffffff", 0.35 + 0.50 * intensity)
+        spec_col = blend_hex(hot_col, "#ffffff", 0.35 + 0.50 * intensity)
         self.status_canvas.create_oval(
             cx - 4.0, cy - 4.1, cx - 1.1, cy - 1.4,
             fill=spec_col, outline=""
@@ -1943,7 +1462,7 @@ class BahsGuiApp(BaseWindow):
                 pil_img = pil_img.convert("RGBA")
             pil_img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
             if bg_hex:
-                bg_rgba = _hex_to_rgb(bg_hex) + (255,)
+                bg_rgba = hex_to_rgb(bg_hex) + (255,)
                 canvas_bg = Image.new("RGBA", pil_img.size, bg_rgba)
                 pil_img = Image.alpha_composite(canvas_bg, pil_img)
             return ImageTk.PhotoImage(pil_img)
@@ -1965,10 +1484,10 @@ class BahsGuiApp(BaseWindow):
         if not HAS_PIL or ImageFont is None:
             return None
         try:
-            bg_rgb = _hex_to_rgb("#181b20" if HAS_TTKB else "#f4f6f8") + (255,)
-            border_rgb = _hex_to_rgb("#334155" if HAS_TTKB else "#cbd5e1") + (255,)
-            fg_rgb = _hex_to_rgb("#f8fafc" if HAS_TTKB else "#111827") + (255,)
-            sub_rgb = _hex_to_rgb("#38bdf8" if HAS_TTKB else "#0284c7") + (255,)
+            bg_rgb = hex_to_rgb("#181b20" if HAS_TTKB else "#f4f6f8") + (255,)
+            border_rgb = hex_to_rgb("#334155" if HAS_TTKB else "#cbd5e1") + (255,)
+            fg_rgb = hex_to_rgb("#f8fafc" if HAS_TTKB else "#111827") + (255,)
+            sub_rgb = hex_to_rgb("#38bdf8" if HAS_TTKB else "#0284c7") + (255,)
 
             canvas_img = Image.new("RGBA", (box_w, box_h), bg_rgb)
             draw = ImageDraw.Draw(canvas_img)
@@ -2917,6 +2436,7 @@ class BahsGuiApp(BaseWindow):
             flash_var=self.flash_var,
             width=136,
             height=74,
+            is_dark=HAS_TTKB,
         )
         self.transition_preview.pack(side=RIGHT, padx=(10, 0))
 
