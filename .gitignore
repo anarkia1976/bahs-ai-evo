@@ -230,3 +230,19 @@ TMP/
 LOG/
 EXTRA/
 MUSIC/
+
+# Pesi modelli AI e file multimediali pesanti
+*.pt
+*.onnx
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.m4v
+*.webm
+*.mp3
+*.wav
+*.aac
+*.m4a
+*.ogg
+*.flac
