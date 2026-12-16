@@ -75,6 +75,70 @@ def load_window_icon_pil(
     return build_basketball_pil_image(size=size)
 
 
+def resolve_header_banner_path(
+    project_root: str | Path | None = None,
+    base_dir: str | Path | None = None,
+    rel_parts: tuple[str, ...] = ("EXTRA", "README-IMG", "bahs_ui_header.png"),
+) -> Path | None:
+    candidates: list[Path] = []
+    for root in (base_dir, project_root):
+        if root is not None:
+            candidates.append(Path(root).joinpath(*rel_parts))
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except Exception:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def load_header_banner_photo(
+    project_root: str | Path | None = None,
+    base_dir: str | Path | None = None,
+    max_height: int = 74,
+    max_width: int = 640,
+) -> tk.PhotoImage | None:
+    if not HAS_PIL or Image is None or ImageTk is None:
+        return None
+
+    banner_path = resolve_header_banner_path(
+        project_root=project_root,
+        base_dir=base_dir,
+    )
+    if banner_path is None:
+        return None
+
+    try:
+        with Image.open(banner_path) as im:
+            rgba = im.convert("RGBA").copy()
+
+        orig_w, orig_h = rgba.size
+        if orig_w <= 0 or orig_h <= 0:
+            return None
+
+        scale_h = max_height / float(orig_h)
+        scale_w = max_width / float(orig_w)
+        scale = min(scale_h, scale_w)
+
+        new_w = max(1, int(round(orig_w * scale)))
+        new_h = max(1, int(round(orig_h * scale)))
+
+        if (new_w, new_h) != (orig_w, orig_h):
+            resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+            rgba = rgba.resize((new_w, new_h), resample)
+
+        return ImageTk.PhotoImage(rgba)
+    except Exception:
+        return None
+
+
 def draw_supersampled_icon_pil(
     name: str,
     color: str,

@@ -39,6 +39,7 @@ from bahs_gui_icons import (
     HAS_PIL,
     IconRegistry,
     build_basketball_pil_image,
+    load_header_banner_photo,
     load_window_icon_pil,
     make_step_badge,
     resolve_custom_ico_path,
@@ -208,6 +209,8 @@ class BahsGuiApp(BaseWindow):
 
         self._window_icon_img: tk.PhotoImage | None = None
         self._header_ball_img: tk.PhotoImage | None = None
+        self._header_banner_img: tk.PhotoImage | None = None
+        self._header_container: ttk.Frame | None = None
         self._last_normal_geometry: str = "1180x880"
 
         self.settings_mgr = SettingsManager(
@@ -245,6 +248,42 @@ class BahsGuiApp(BaseWindow):
 
     def _get_panel_bg(self, widget) -> str:
         return get_panel_bg(widget, self.style if HAS_TTKB else None)
+
+    def _render_header_banner(self) -> None:
+        if self._header_container is None:
+            return
+
+        for child in self._header_container.winfo_children():
+            child.destroy()
+
+        try:
+            base_root = self.runner.root_dir()
+        except Exception:
+            base_root = None
+
+        banner_photo = load_header_banner_photo(
+            project_root=self.project_root,
+            base_dir=base_root,
+            max_height=140,
+            max_width=646,
+        )
+        self._header_banner_img = banner_photo
+
+        if banner_photo is not None:
+            panel_bg = self._get_panel_bg(self._header_container)
+            lbl = tk.Label(
+                self._header_container,
+                image=banner_photo,
+                bg=panel_bg,
+                bd=0,
+                highlightthickness=0,
+            )
+            lbl.pack(anchor=W, pady=(0, 6))
+            self._header_ball_img = None
+            return
+
+        app_style = self.style if HAS_TTKB else None
+        self._header_ball_img = build_header_banner(self._header_container, app_style=app_style)
 
     def _refresh_all_panels(self) -> None:
         self._refresh_system_info()
@@ -446,7 +485,9 @@ class BahsGuiApp(BaseWindow):
         main_pad = ttk.Frame(root_scroll, padding=10)
         main_pad.pack(fill=BOTH, expand=True)
 
-        self._header_ball_img = build_header_banner(main_pad, app_style=app_style)
+        self._header_container = ttk.Frame(main_pad)
+        self._header_container.pack(fill=X)
+        self._render_header_banner()
 
         top_box = ttk.LabelFrame(main_pad, text="  Progetto & Risorse di Sistema  ", padding=8)
         top_box.pack(fill=X, pady=(0, 8))
@@ -889,6 +930,7 @@ class BahsGuiApp(BaseWindow):
             self.base_dir_var.set(chosen)
             self._load_settings()
             self._set_basketball_window_icon()
+            self._render_header_banner()
             self._on_tipo_changed()
             self._refresh_all_panels()
 
