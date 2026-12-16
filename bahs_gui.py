@@ -246,6 +246,7 @@ class BahsGuiApp(BaseWindow):
         self._on_tipo_changed()
         self._refresh_all_panels()
         self._poll_log_queue()
+        self.after(1500, self._poll_in_folder_status)
         self._apply_windows_dark_titlebar()
 
     def _get_panel_bg(self, widget) -> str:
@@ -292,6 +293,14 @@ class BahsGuiApp(BaseWindow):
         self.runner.refresh_in_videos_status()
         self.assets.refresh_extra_logo()
         self.assets.refresh_extra_assets_status()
+
+    def _poll_in_folder_status(self) -> None:
+        try:
+            if hasattr(self, "runner") and hasattr(self, "in_card") and not self.runner.is_busy():
+                self.runner.refresh_in_videos_status()
+        except Exception:
+            pass
+        self.after(1500, self._poll_in_folder_status)
 
     def _effective_text_effect(self, raw_val: str, default_code: str) -> str:
         cleaned = raw_val.strip()

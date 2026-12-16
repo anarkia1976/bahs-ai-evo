@@ -92,9 +92,12 @@ class PipelineRunner:
         return False
 
     def refresh_in_videos_status(self) -> None:
+        count = len(self.list_in_videos(self.root_dir()))
+        if hasattr(self.app, "in_card"):
+            self.app.in_card.update_status(count)
+            return
         if not hasattr(self.app, "in_status_lbl"):
             return
-        count = len(self.list_in_videos(self.root_dir()))
         if count > 0:
             voce = "video pronto e disponibile" if count == 1 else "video pronti e disponibili"
             icon_img = self.app._get_ui_icon("movie", color="#38bdf8", size=18)
@@ -151,6 +154,7 @@ class PipelineRunner:
                 self.app._append_log(f"[IN] Copia in corso ({idx}/{total_files}): {src.name}...\n")
                 copy_file_buffered(src, dest)
                 copied.append(dest.name)
+                self.app.after(0, self.refresh_in_videos_status)
                 self.app._set_status_from_worker("in_corso", progress_pct=int(round((idx / max(1, total_files)) * 100.0)))
         except Exception as exc:
             has_error = True
