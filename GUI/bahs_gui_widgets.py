@@ -3,11 +3,11 @@ import tkinter as tk
 
 try:
     import ttkbootstrap as ttk
-    from ttkbootstrap.constants import BOTH, EW, LEFT, NS, W, X
+    from ttkbootstrap.constants import BOTH, EW, LEFT, NS, RIGHT, W, X
     HAS_TTKB = True
 except ImportError:
     from tkinter import ttk
-    from tkinter.constants import BOTH, EW, LEFT, NS, W, X
+    from tkinter.constants import BOTH, EW, LEFT, NS, RIGHT, W, X
     HAS_TTKB = False
 
 try:
@@ -216,6 +216,324 @@ def add_param_guide(parent: ttk.Frame, items: list[tuple[str, str, str]], app_st
         line.pack(anchor=W, fill=X)
         labels.append(line)
     guide_frame.bind("<Configure>", lambda e: [lbl.configure(wraplength=max(220, e.width - 8)) for lbl in labels])
+
+
+def _metric_card_palette() -> tuple[str, str, str, str, str]:
+    if HAS_TTKB:
+        return "#161b22", "#30363d", "#f8fafc", "#94a3b8", "#262c36"
+    return "#ffffff", "#cbd5e1", "#0f172a", "#475569", "#e2e8f0"
+
+
+class SystemStatsStrip(ttk.Frame):
+    """Striscia grafica a 4 card identiche per CPU, RAM (con mini-barra), Worker e Preset."""
+
+    CARD_HEIGHT = 76
+
+    def __init__(self, parent, app_style=None, icon_getter=None) -> None:
+        super().__init__(parent)
+        self.app_style = app_style
+        self.icon_getter = icon_getter
+        self._last_res: dict = {}
+        self._cards: dict[str, dict] = {}
+        self._build_cards()
+
+    def _build_cards(self) -> None:
+        bg_card, border_col, fg_main, fg_sub, track_col = _metric_card_palette()
+        specs = [
+            ("cpu", "CPU", "#38bdf8", "memory", 0),
+            ("ram", "RAM DISP.", "#22c55e", "tune", 1),
+            ("worker", "WORKER", "#a855f7", "play_circle", 2),
+            ("preset", "PRESET", "#f97316", "palette", 3),
+        ]
+
+        self.rowconfigure(0, weight=1, minsize=self.CARD_HEIGHT)
+
+        for key, title, accent, ic_name, col_idx in specs:
+            self.columnconfigure(col_idx, weight=1, uniform="sys_stat")
+
+            outer = tk.Frame(
+                self,
+                bg=border_col,
+                height=self.CARD_HEIGHT,
+                padx=1,
+                pady=1,
+                highlightthickness=0,
+            )
+            outer.grid(
+                row=0,
+                column=col_idx,
+                sticky="nsew",
+                padx=(0 if col_idx == 0 else 4, 4 if col_idx < 3 else 0),
+            )
+            outer.grid_propagate(False)
+            outer.pack_propagate(False)
+            outer.rowconfigure(0, weight=1)
+            outer.columnconfigure(0, weight=1)
+
+            inner = tk.Frame(outer, bg=bg_card, padx=8, pady=5)
+            inner.grid(row=0, column=0, sticky="nsew")
+            inner.pack_propagate(False)
+
+            tk.Frame(inner, bg=accent, height=2).pack(fill=X, pady=(0, 3))
+
+            top_row = tk.Frame(inner, bg=bg_card)
+            top_row.pack(fill=X)
+
+            ic_lbl = tk.Label(top_row, bg=bg_card, bd=0, highlightthickness=0)
+            ic_lbl.pack(side=LEFT, padx=(0, 5))
+
+            tk.Label(
+                top_row,
+                text=title,
+                font=("Segoe UI", 7, "bold"),
+                fg=accent,
+                bg=bg_card,
+            ).pack(side=LEFT)
+
+            val_lbl = tk.Label(
+                inner,
+                text="-",
+                font=("Segoe UI", 10, "bold"),
+                fg=fg_main,
+                bg=bg_card,
+                anchor=W,
+            )
+            val_lbl.pack(fill=X, pady=(1, 0))
+
+            sub_lbl = tk.Label(
+                inner,
+                text="",
+                font=("Segoe UI", 7),
+                fg=fg_sub,
+                bg=bg_card,
+                anchor=W,
+            )
+            sub_lbl.pack(fill=X)
+
+            ram_bar = None
+            if key == "ram":
+                ram_bar = tk.Canvas(
+                    inner,
+                    height=4,
+                    bg=track_col,
+                    highlightthickness=0,
+                    bd=0,
+                )
+                ram_bar.pack(fill=X, pady=(3, 0))
+                ram_bar.bind("<Configure>", lambda _e: self._redraw_ram_bar())
+
+            self._cards[key] = {
+                "outer": outer,
+                "icon_lbl": ic_lbl,
+                "icon_name": ic_name,
+                "icon_img": None,
+                "val": val_lbl,
+                "sub": sub_lbl,
+                "bar": ram_bar,
+                "accent": accent,
+            }
+
+        self.refresh_icons()
+
+    def refresh_icons(self) -> None:
+        if not callable(self.icon_getter):
+            return
+        for card in self._cards.values():
+            ic_img = self.icon_getter(card["icon_name"], color=card["accent"], size=15)
+            card["icon_img"] = ic_img
+            ic_lbl = card["icon_lbl"]
+            if ic_img is not None:
+                ic_lbl.configure(image=ic_img, text="")
+            else:
+                ic_lbl.configure(image="", text="")
+
+    def _redraw_ram_bar(self) -> None:
+        res = self._last_res or {}
+        ram_avail = float(res.get("ram_avail", 0.0) or 0.0)
+        ram_tot = max(0.1, float(res.get("ram_tot", 1.0) or 1.0))
+        ratio = max(0.0, min(1.0, ram_avail / ram_tot))
+        pct = int(round(ratio * 100))
+        ram_color = "#22c55e" if pct >= 45 else ("#f59e0b" if pct >= 20 else "#ef4444")
+
+        bar: tk.Canvas | None = self._cards.get("ram", {}).get("bar")
+        if bar is None:
+            return
+        w = max(20, bar.winfo_width() or 120)
+        bar.delete("all")
+        bar.create_rectangle(0, 0, int(round(w * ratio)), 4, fill=ram_color, outline="")
+
+    def update_stats(self, res: dict) -> None:
+        self._last_res = dict(res or {})
+
+        threads = self._last_res.get("threads", "-")
+        cores = self._last_res.get("cores", "-")
+        ram_avail = float(self._last_res.get("ram_avail", 0.0) or 0.0)
+        ram_tot = max(0.1, float(self._last_res.get("ram_tot", 1.0) or 1.0))
+        workers = self._last_res.get("max_workers", "-")
+        norm_workers = self._last_res.get("norm_workers")
+        preset = str(self._last_res.get("preset", "-")).upper()
+        imgsz_def = self._last_res.get("imgsz_default")
+
+        c_cpu = self._cards["cpu"]
+        c_cpu["val"].configure(text=f"{threads} thread")
+        c_cpu["sub"].configure(text=f"{cores} core fisici")
+
+        ratio = max(0.0, min(1.0, ram_avail / ram_tot))
+        pct = int(round(ratio * 100))
+        c_ram = self._cards["ram"]
+        c_ram["val"].configure(text=f"{ram_avail:.1f} / {ram_tot:.1f} GB")
+        c_ram["sub"].configure(text=f"{pct}% disponibile")
+        self._redraw_ram_bar()
+
+        c_wrk = self._cards["worker"]
+        c_wrk["val"].configure(text=f"{workers} attivi")
+        c_wrk["sub"].configure(text=f"Norm: {norm_workers} · Pool" if norm_workers is not None else "Pool elaborazione")
+
+        c_pre = self._cards["preset"]
+        c_pre["val"].configure(text=preset)
+        c_pre["sub"].configure(text=f"Imgsz: {imgsz_def}" if imgsz_def else "Profilo automatico")
+
+
+class InFolderCard(ttk.Frame):
+    """Card coordinata per lo stato della cartella IN/ e i relativi pulsanti azione."""
+
+    CARD_HEIGHT = 76
+
+    def __init__(self, parent, icon_getter=None, on_upload=None, on_clear=None, on_refresh=None, btn_factory=None) -> None:
+        super().__init__(parent)
+        self.icon_getter = icon_getter
+        self.on_upload = on_upload
+        self.on_clear = on_clear
+        self.on_refresh = on_refresh
+        self.btn_factory = btn_factory
+
+        self._count: int = 0
+        self._icon_img: tk.PhotoImage | None = None
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        bg_card, border_col, fg_main, fg_sub, _ = _metric_card_palette()
+        accent = "#22c55e"
+
+        self.rowconfigure(0, weight=1, minsize=self.CARD_HEIGHT)
+        self.columnconfigure(0, weight=1)
+
+        outer = tk.Frame(
+            self,
+            bg=border_col,
+            height=self.CARD_HEIGHT,
+            padx=1,
+            pady=1,
+            highlightthickness=0,
+        )
+        outer.grid(row=0, column=0, sticky="nsew")
+        outer.grid_propagate(False)
+        outer.pack_propagate(False)
+        outer.rowconfigure(0, weight=1)
+        outer.columnconfigure(0, weight=1)
+
+        inner = tk.Frame(outer, bg=bg_card, padx=8, pady=5)
+        inner.grid(row=0, column=0, sticky="nsew")
+        inner.pack_propagate(False)
+
+        self._accent_bar = tk.Frame(inner, bg=accent, height=2)
+        self._accent_bar.pack(fill=X, pady=(0, 3))
+
+        body = tk.Frame(inner, bg=bg_card)
+        body.pack(fill=BOTH, expand=True)
+
+        left_col = tk.Frame(body, bg=bg_card)
+        left_col.pack(side=LEFT, fill=BOTH, expand=True)
+
+        top_row = tk.Frame(left_col, bg=bg_card)
+        top_row.pack(fill=X)
+
+        self._ic_lbl = tk.Label(top_row, bg=bg_card, bd=0, highlightthickness=0)
+        self._ic_lbl.pack(side=LEFT, padx=(0, 5))
+
+        self._title_lbl = tk.Label(
+            top_row,
+            text="CARTELLA IN/",
+            font=("Segoe UI", 7, "bold"),
+            fg=accent,
+            bg=bg_card,
+        )
+        self._title_lbl.pack(side=LEFT)
+
+        self._val_lbl = tk.Label(
+            left_col,
+            text="0 video",
+            font=("Segoe UI", 10, "bold"),
+            fg=fg_main,
+            bg=bg_card,
+            anchor=W,
+        )
+        self._val_lbl.pack(fill=X, pady=(1, 0))
+
+        self._sub_lbl = tk.Label(
+            left_col,
+            text="In attesa di sorgenti",
+            font=("Segoe UI", 7),
+            fg=fg_sub,
+            bg=bg_card,
+            anchor=W,
+        )
+        self._sub_lbl.pack(fill=X)
+
+        btn_col = tk.Frame(body, bg=bg_card)
+        btn_col.pack(side=RIGHT, padx=(8, 0))
+
+        self._btns: list[ttk.Button] = []
+        actions = [
+            ("Carica Video in IN...", self.on_upload, "success-outline", "upload", "#22c55e"),
+            ("Pulisci IN/", self.on_clear, "danger-outline", "delete", "#ef4444"),
+            ("Aggiorna", self.on_refresh, "secondary-outline", "refresh", "#94a3b8"),
+        ]
+        for idx, (txt, cmd, style, ic_name, ic_col) in enumerate(actions):
+            if callable(self.btn_factory):
+                b = self.btn_factory(btn_col, txt, cmd, bootstyle=style, icon_name=ic_name, icon_color=ic_col)
+            else:
+                b = ttk.Button(btn_col, text=txt, command=cmd)
+            b.pack(side=LEFT, padx=(0 if idx == 0 else 4, 0))
+            self._btns.append(b)
+
+        self.update_status(0)
+
+    def _active_accent(self) -> tuple[str, str]:
+        if self._count > 0:
+            return "#22c55e", "movie"
+        return "#f59e0b", "warning"
+
+    def refresh_icons(self) -> None:
+        accent, ic_name = self._active_accent()
+        self._accent_bar.configure(bg=accent)
+        self._title_lbl.configure(fg=accent)
+        ic_img = self.icon_getter(ic_name, color=accent, size=15) if callable(self.icon_getter) else None
+        self._icon_img = ic_img
+        if ic_img is not None:
+            self._ic_lbl.configure(image=ic_img, text="")
+        else:
+            self._ic_lbl.configure(image="", text="")
+
+    def set_actions_enabled(self, enabled: bool) -> None:
+        st = "normal" if enabled else "disabled"
+        for b in self._btns:
+            try:
+                b.configure(state=st)
+            except Exception:
+                pass
+
+    def update_status(self, count: int) -> None:
+        self._count = max(0, int(count))
+        if self._count == 1:
+            self._val_lbl.configure(text="1 video pronto")
+            self._sub_lbl.configure(text="Sorgente disponibile in IN/")
+        elif self._count > 1:
+            self._val_lbl.configure(text=f"{self._count} video pronti")
+            self._sub_lbl.configure(text="Sorgenti disponibili in IN/")
+        else:
+            self._val_lbl.configure(text="0 video pronti")
+        self.refresh_icons()
 
 
 class StatusLedController:

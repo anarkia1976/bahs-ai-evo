@@ -51,7 +51,9 @@ from bahs_gui_preview import (
 from bahs_gui_runner import PipelineRunner
 from bahs_gui_settings import SettingsManager, build_setting_specs
 from bahs_gui_widgets import (
+    InFolderCard,
     StatusLedController,
+    SystemStatsStrip,
     add_param_guide,
     build_adv_step_header,
     build_header_banner,
@@ -370,6 +372,10 @@ class BahsGuiApp(BaseWindow):
 
     def _on_icon_style_changed(self, _event=None) -> None:
         self.icons.refresh_registered_buttons(compound=LEFT)
+        if hasattr(self, "sys_stats"):
+            self.sys_stats.refresh_icons()
+        if hasattr(self, "in_card"):
+            self.in_card.refresh_icons()
         self.runner.refresh_in_videos_status()
         self._refresh_system_info()
         self.assets.refresh_extra_assets_status()
@@ -514,16 +520,22 @@ class BahsGuiApp(BaseWindow):
         icon_style_combo.pack(side=LEFT)
         icon_style_combo.bind("<<ComboboxSelected>>", self._on_icon_style_changed)
 
-        self.sys_label = ttk.Label(left_info, text="")
-        self.sys_label.pack(anchor=W, pady=(5, 0))
+        self.sys_stats = SystemStatsStrip(
+            left_info,
+            app_style=app_style,
+            icon_getter=self._get_ui_icon,
+        )
+        self.sys_stats.pack(fill=X, pady=(6, 2))
 
-        row_in = ttk.Frame(left_info)
-        row_in.pack(fill=X, pady=(4, 0))
-        self.in_status_lbl = ttk.Label(row_in, text="Cartella IN: -")
-        self.in_status_lbl.pack(side=LEFT, fill=X, expand=True)
-        self._btn(row_in, "Carica Video in IN...", lambda: self.runner.upload_videos_to_in(), bootstyle="success-outline", icon_name="upload", icon_color="#22c55e").pack(side=LEFT, padx=(0, 4))
-        self._btn(row_in, "Pulisci IN/", self.runner.clear_in_folder, bootstyle="danger-outline", icon_name="delete", icon_color="#ef4444").pack(side=LEFT, padx=(0, 4))
-        self._btn(row_in, "Aggiorna", self.runner.refresh_in_videos_status, bootstyle="secondary-outline", icon_name="refresh", icon_color="#94a3b8").pack(side=LEFT)
+        self.in_card = InFolderCard(
+            left_info,
+            icon_getter=self._get_ui_icon,
+            on_upload=lambda: self.runner.upload_videos_to_in(),
+            on_clear=self.runner.clear_in_folder,
+            on_refresh=self.runner.refresh_in_videos_status,
+            btn_factory=self._btn,
+        )
+        self.in_card.pack(fill=X, pady=(4, 0))
 
         self.logo_preview_lbl = tk.Label(
             top_grid,
@@ -950,17 +962,8 @@ class BahsGuiApp(BaseWindow):
 
     def _refresh_system_info(self) -> None:
         res = compute_system_resources()
-        icon_cpu = self._get_ui_icon("memory", color="#38bdf8", size=17)
-        extra = {"image": icon_cpu, "compound": LEFT} if icon_cpu else {}
-        self.sys_label.configure(
-            text=(
-                f" CPU: {res['threads']} thread ({res['cores']} core)   ·   "
-                f"RAM disp.: {res['ram_avail']}/{res['ram_tot']} GB   ·   "
-                f"Worker: {res['max_workers']}   ·   "
-                f"Preset: {res['preset']}"
-            ),
-            **extra,
-        )
+        if hasattr(self, "sys_stats"):
+            self.sys_stats.update_stats(res)
 
     def _open_folder(self, sub: str) -> None:
         target = self.runner.root_dir() / sub
