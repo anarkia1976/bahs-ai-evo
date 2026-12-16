@@ -44,9 +44,17 @@ def get_panel_bg(widget, app_style=None) -> str:
     return "#f0f0f0"
 
 
-def build_scrollable_container(parent: ttk.Frame, app_style=None, is_log_widget_fn=None) -> ttk.Frame:
+def build_scrollable_container(
+    parent: ttk.Frame,
+    app_style=None,
+    is_log_widget_fn=None,
+    side: str | None = None,
+) -> ttk.Frame:
     wrapper = ttk.Frame(parent)
-    wrapper.pack(fill=BOTH, expand=True)
+    if side is not None:
+        wrapper.pack(side=side, fill=BOTH, expand=True)
+    else:
+        wrapper.pack(fill=BOTH, expand=True)
 
     canvas = tk.Canvas(wrapper, bg=get_panel_bg(parent, app_style), highlightthickness=0, bd=0)
     v_scroll = ttk.Scrollbar(wrapper, orient=tk.VERTICAL, command=canvas.yview)

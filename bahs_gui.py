@@ -481,6 +481,10 @@ class BahsGuiApp(BaseWindow):
 
     def _build_ui(self) -> None:
         app_style = self.style if HAS_TTKB else None
+
+        bottom_bar = ttk.Frame(self, padding=(10, 4, 10, 8))
+        bottom_bar.pack(side=tk.BOTTOM, fill=X)
+
         root_scroll = build_scrollable_container(self, app_style=app_style, is_log_widget_fn=self._is_inside_log)
         main_pad = ttk.Frame(root_scroll, padding=10)
         main_pad.pack(fill=BOTH, expand=True)
@@ -551,8 +555,8 @@ class BahsGuiApp(BaseWindow):
         self._build_advanced_tab(tab_adv)
         self._build_assets_tab(tab_assets)
 
-        action_bar = ttk.Frame(main_pad)
-        action_bar.pack(fill=X, pady=(0, 2))
+        action_bar = ttk.Frame(bottom_bar)
+        action_bar.pack(fill=X)
 
         self.btn_run_all = self._btn(
             action_bar,
@@ -649,11 +653,11 @@ class BahsGuiApp(BaseWindow):
             ).grid(row=0, column=2, rowspan=2, padx=(8, 0))
 
         log_box = ttk.LabelFrame(parent, text="  Output Elaborazione  ", padding=8)
-        log_box.pack(fill=BOTH, expand=True)
+        log_box.pack(fill=BOTH, expand=False)
 
         self.log_text = tk.Text(
             log_box,
-            height=9,
+            height=14,
             wrap=tk.NONE,
             font=("Consolas", 9),
             bg="#0d1117" if HAS_TTKB else "#111111",
