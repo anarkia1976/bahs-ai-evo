@@ -471,9 +471,9 @@ class PipelineRunner:
         self.app._set_status_state("in_corso", current_step=1, total_steps=len(stages), progress_pct=0)
 
         self.app._append_log(
-            f"\n{'=' * 72}\n"
+            f"\n{'=' * 100}\n"
             f"[GUI] Avvio PIPELINE COMPLETA (Highlights 1080p -> Highlights Reel -> Gameday)\n"
-            f"{'=' * 72}\n"
+            f"{'=' * 100}\n"
         )
         self.worker_thread = threading.Thread(
             target=self._run_multi_stage_worker,
@@ -497,9 +497,9 @@ class PipelineRunner:
         self.app._set_status_state("in_corso", current_step=1, total_steps=len(scripts), progress_pct=0)
 
         self.app._append_log(
-            f"\n{'=' * 72}\n"
+            f"\n{'=' * 100}\n"
             f"[GUI] Avvio {mode_label} | Tipo={self.app._effective_tipo()} | Formato={self.app._effective_formato()}\n"
-            f"{'=' * 72}\n"
+            f"{'=' * 100}\n"
         )
         self.worker_thread = threading.Thread(target=self._run_worker, args=(scripts, base_dir), daemon=True)
         self.worker_thread.start()
@@ -713,9 +713,9 @@ class PipelineRunner:
                     break
             else:
                 self.app._append_log(
-                    f"\n{'=' * 72}\n"
+                    f"\n{'=' * 100}\n"
                     f"[GUI] PIPELINE COMPLETA terminata (Highlights 1080p, Highlights Reel, Gameday)! Controlla FINAL/.\n"
-                    f"{'=' * 72}\n"
+                    f"{'=' * 100}\n"
                 )
                 final_state = "terminato"
         except Exception as exc:
@@ -732,7 +732,7 @@ class PipelineRunner:
         try:
             ok = self._execute_script_list(scripts=scripts, base_dir=base_dir)
             if ok:
-                self.app._append_log(f"\n{'=' * 72}\n[GUI] Elaborazione terminata! Controlla la cartella FINAL/.\n{'=' * 72}\n")
+                self.app._append_log(f"\n{'=' * 100}\n[GUI] Elaborazione terminata! Controlla la cartella FINAL/.\n{'=' * 100}\n")
                 final_state = "terminato"
             else:
                 final_state = "errore"

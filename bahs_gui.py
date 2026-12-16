@@ -642,11 +642,47 @@ class BahsGuiApp(BaseWindow):
             cb_kwargs["bootstyle"] = "round-toggle"
         ttk.Checkbutton(yolo_ctrls, **cb_kwargs).pack(side=LEFT)
 
-        add_param_guide(yolo_box, [
-            ("Modello / Device", "Più grande il modello (n→x): +precisione, +tempi e VRAM; device (auto/cuda/cpu) sceglie GPU/CPU (scarica da GitHub se manca in EXTRA/MODEL/)", "yolo26n..x.pt | auto/cuda/cpu"),
-            ("Conf / Alpha / Gap", "+Conf: -falsi positivi, +buchi; +Alpha: camera +reattiva, -fluida; +Gap: copre buchi +lunghi, interpolazione -precisa", "Conf 0.01-1.0 (0.40) | Alpha 0.05-1.0 (0.10) | Gap >=1 (60)"),
-            ("Imgsz / Verbose logs", "Imgsz più alto: rileva meglio palloni piccoli/lontani ma più lento; Verbose logs genera log dettagliato e report .xlsx in LOG/", "320-1920 o auto (def. 1280) | Verbose logs ON/OFF"),
-        ], app_style=app_style)
+        add_param_guide(
+            yolo_box,
+            [
+                (
+                    "Modello",
+                    "Dimensione del peso YOLO (n → x): maggiore precisione, ma più tempi di calcolo e VRAM. Se assente in EXTRA/MODEL/, viene scaricato da GitHub.",
+                    "yolo26n.pt .. yolo26x.pt",
+                ),
+                (
+                    "Device",
+                    "Hardware su cui eseguire l'inferenza (selezione automatica, GPU NVIDIA o CPU).",
+                    "auto | cuda | cpu",
+                ),
+                (
+                    "Conf",
+                    "Soglia minima di confidenza rilevamento: valori più alti riducono i falsi positivi ma aumentano i buchi di rilevamento.",
+                    "0.01 - 1.0 (def. 0.40)",
+                ),
+                (
+                    "Alpha",
+                    "Fattore di smoothing del tracking camera: valori più alti rendono l'inquadratura più reattiva ma meno fluida.",
+                    "0.05 - 1.0 (def. 0.10)",
+                ),
+                (
+                    "Gap",
+                    "Numero massimo di frame consecutivi senza rilevamento coperti per interpolazione: valori più alti coprono buchi più lunghi ma con interpolazione meno precisa.",
+                    ">= 1 (def. 60)",
+                ),
+                (
+                    "Imgsz",
+                    "Risoluzione di inferenza: valori più alti aiutano a rilevare palloni piccoli o lontani, ma rallentano l'elaborazione.",
+                    "320 - 1920 o auto (def. 1280)",
+                ),
+                (
+                    "Verbose logs",
+                    "Abilita il log dettagliato e salva il report Excel (.xlsx) nella cartella LOG/.",
+                    "ON / OFF",
+                ),
+            ],
+            app_style=app_style,
+        )
 
         merge_box = ttk.LabelFrame(grid_wrap, padding=8)
         merge_box.grid(row=2, column=0, sticky="nsew", padx=(0, 5))
