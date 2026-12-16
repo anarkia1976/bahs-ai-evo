@@ -39,7 +39,9 @@ from bahs_gui_icons import (
     HAS_PIL,
     IconRegistry,
     build_basketball_pil_image,
+    load_window_icon_pil,
     make_step_badge,
+    resolve_custom_ico_path,
 )
 from bahs_gui_preview import (
     TRANSITION_CHOICES,
@@ -58,6 +60,7 @@ from bahs_gui_widgets import (
 
 DEFAULT_ICON_PACK = "lucide"
 ICON_STYLE_CHOICES = ["Lineare", "Pieno", "Basket"]
+WINDOWS_APP_USER_MODEL_ID = "BAHS.BasketballHighlightsAutomationSuite.GUI"
 
 YOLO_MODEL_CHOICES = [
     "yolo26n.pt",
@@ -74,6 +77,16 @@ def _sanitize_yolo_model_choice(raw_val: object) -> str:
     if cleaned and not cleaned.endswith(".pt"):
         cleaned = f"{cleaned}.pt"
     return cleaned if cleaned in YOLO_MODEL_CHOICES else DEFAULT_YOLO_MODEL
+
+
+def _set_windows_app_user_model_id(app_id: str = WINDOWS_APP_USER_MODEL_ID) -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception:
+        pass
 
 
 LINE_COLOR_CHOICES: dict[str, str] = {
@@ -123,6 +136,8 @@ BaseWindow = ttk.Window if HAS_TTKB else tk.Tk
 
 class BahsGuiApp(BaseWindow):
     def __init__(self, project_root: Path | None = None, scripts_dir: Path | None = None) -> None:
+        _set_windows_app_user_model_id()
+
         if HAS_TTKB:
             super().__init__(themename="darkly")
         else:
@@ -325,15 +340,46 @@ class BahsGuiApp(BaseWindow):
         if not HAS_PIL or ImageTk is None:
             return
         try:
-            pil_icon = build_basketball_pil_image(64)
+            try:
+                base_root = self.runner.root_dir()
+            except Exception:
+                base_root = None
+
+            custom_ico = resolve_custom_ico_path(
+                project_root=self.project_root,
+                base_dir=base_root,
+                filename="bahs_icon.ico",
+            )
+            if custom_ico is not None and os.name == "nt":
+                try:
+                    self.iconbitmap(default=str(custom_ico))
+                    self.iconbitmap(str(custom_ico))
+                except Exception:
+                    pass
+
+            pil_icon = load_window_icon_pil(
+                size=64,
+                project_root=self.project_root,
+                base_dir=base_root,
+                filename="bahs_icon.ico",
+            )
+            if pil_icon is None:
+                pil_icon = build_basketball_pil_image(64)
             if pil_icon is None:
                 return
-            self._window_icon_img = ImageTk.PhotoImage(pil_icon.resize((32, 32), Image.Resampling.LANCZOS))
+
+            resample = Image.Resampling.LANCZOS if (Image is not None and hasattr(Image, "Resampling")) else Image.LANCZOS
+            self._window_icon_img = ImageTk.PhotoImage(pil_icon.resize((32, 32), resample))
             self.iconphoto(True, self._window_icon_img)
-            if os.name == "nt":
-                ico_path = self.runner.root_dir() / "TMP" / "_bahs_ball_icon.ico"
+
+            if custom_ico is None and os.name == "nt" and base_root is not None:
+                ico_path = base_root / "TMP" / "_bahs_ball_icon.ico"
                 ico_path.parent.mkdir(parents=True, exist_ok=True)
-                pil_icon.save(ico_path, format="ICO", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64)])
+                pil_icon.save(
+                    ico_path,
+                    format="ICO",
+                    sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64)],
+                )
                 self.iconbitmap(str(ico_path))
         except Exception:
             pass
@@ -842,6 +888,7 @@ class BahsGuiApp(BaseWindow):
             self.runner.gui_log_file = None
             self.base_dir_var.set(chosen)
             self._load_settings()
+            self._set_basketball_window_icon()
             self._on_tipo_changed()
             self._refresh_all_panels()
 
@@ -910,6 +957,7 @@ class BahsGuiApp(BaseWindow):
 
 
 def main() -> None:
+    _set_windows_app_user_model_id()
     app = BahsGuiApp()
     app.mainloop()
 

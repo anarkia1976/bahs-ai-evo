@@ -1,4 +1,6 @@
 import math
+import os
+from pathlib import Path
 import tkinter as tk
 
 try:
@@ -19,6 +21,58 @@ def apply_icon_style_color(base_color: str, style_name: str) -> str:
     if (style_name or "Lineare").strip().lower() == "basket":
         return blend_hex(base_color, "#f97316", 0.55)
     return base_color
+
+
+def resolve_custom_ico_path(
+    project_root: str | Path | None = None,
+    base_dir: str | Path | None = None,
+    filename: str = "bahs_icon.ico",
+) -> Path | None:
+    candidates: list[Path] = []
+    for root in (base_dir, project_root):
+        if root is not None:
+            candidates.append(Path(root) / "EXTRA" / filename)
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except Exception:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def load_window_icon_pil(
+    size: int = 64,
+    project_root: str | Path | None = None,
+    base_dir: str | Path | None = None,
+    filename: str = "bahs_icon.ico",
+):
+    if not HAS_PIL or Image is None:
+        return None
+
+    ico_path = resolve_custom_ico_path(
+        project_root=project_root,
+        base_dir=base_dir,
+        filename=filename,
+    )
+    if ico_path is not None:
+        try:
+            with Image.open(ico_path) as im:
+                rgba_img = im.convert("RGBA").copy()
+            resample = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+            if rgba_img.size != (size, size):
+                rgba_img = rgba_img.resize((size, size), resample)
+            return rgba_img
+        except Exception:
+            pass
+
+    return build_basketball_pil_image(size=size)
 
 
 def draw_supersampled_icon_pil(
