@@ -228,8 +228,10 @@ IN/
 OUT/
 TMP/
 LOG/
-EXTRA/
 MUSIC/
+
+# Files progetto BasketHighlights
+gui_settings.json
 
 # Pesi modelli AI e file multimediali pesanti
 *.pt

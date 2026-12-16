@@ -1,4 +1,6 @@
-# 🏀 BAHS — Basketball Automation Highlights Suite
+<div align="left">
+  <img src="EXTRA/bahs_readme_banner.png" alt="BAHS - Basketball Automation Highlights Suite" width="760">
+</div>
 
 **BAHS** è una suite modulare di script Python progettata per automatizzare la produzione di video di pallacanestro (*Highlights*, *Gameday*, *Friendly Match* e formati *Custom*) a partire dai filmati sorgente inseriti nella cartella `IN/`, affiancata dall'interfaccia grafica desktop **`bahs_gui.py`** e dall'esecuzione diretta dei singoli moduli da riga di comando.
 
