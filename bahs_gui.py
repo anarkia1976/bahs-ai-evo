@@ -467,8 +467,25 @@ class BahsGuiApp(BaseWindow):
         action_bar = ttk.Frame(main_pad)
         action_bar.pack(fill=X, pady=(0, 2))
 
-        self.btn_run_all = self._btn(action_bar, "Avvia Pipeline Completa", self.runner.start_full_pipeline, bootstyle="success", icon_name="play_arrow", icon_color="#ffffff")
+        self.btn_run_all = self._btn(
+            action_bar,
+            "Avvia Pipeline Singola",
+            self.runner.start_full_pipeline,
+            bootstyle="success",
+            icon_name="play_arrow",
+            icon_color="#ffffff",
+        )
         self.btn_run_all.pack(side=LEFT, padx=(0, 6))
+
+        self.btn_run_full_seq = self._btn(
+            action_bar,
+            "Avvia Pipeline Completa",
+            self.runner.start_multi_stage_pipeline,
+            bootstyle="danger",
+            icon_name="play_arrow",
+            icon_color="#ffffff",
+        )
+        self.btn_run_full_seq.pack(side=LEFT, padx=(0, 6))
 
         self.btn_stop = self._btn(action_bar, "Interrompi Pipeline", self.runner.stop_process, bootstyle="danger", icon_name="stop", icon_color="#ffffff")
         self.btn_stop.configure(state=DISABLED)
@@ -479,8 +496,8 @@ class BahsGuiApp(BaseWindow):
             ("OUT/", lambda: self._open_folder("OUT"), "secondary-outline", "folder", "#94a3b8"),
             ("LOG/", lambda: self._open_folder("LOG"), "secondary-outline", "description", "#94a3b8"),
             ("Pulisci Cartelle (but not timestamps)", self.runner.clean_workspace_dirs_keep_timestamps, "warning-outline", "auto_delete", "#f59e0b"),
-            ("Pulisci Log", self.runner.clear_log, "warning-outline", "cleaning_services", "#f59e0b"),
-            ("Pulisci Cartelle", self.runner.clean_workspace_dirs, "warning-outline", "auto_delete", "#f59e0b"),
+            ("Pulisci Logs", self.runner.clear_log, "warning-outline", "cleaning_services", "#f59e0b"),
+            ("Pulisci Cartelle (all)", self.runner.clean_workspace_dirs, "warning-outline", "auto_delete", "#f59e0b"),
         ):
             self._btn(action_bar, btn_text, cmd, bootstyle=style, icon_name=ic_name, icon_color=ic_col).pack(side=LEFT, padx=(0, 4))
 
@@ -850,6 +867,8 @@ class BahsGuiApp(BaseWindow):
 
     def _on_worker_finished(self) -> None:
         self.btn_run_all.configure(state=NORMAL)
+        if hasattr(self, "btn_run_full_seq"):
+            self.btn_run_full_seq.configure(state=NORMAL)
         self.btn_stop.configure(state=DISABLED)
         self.runner.refresh_in_videos_status()
 

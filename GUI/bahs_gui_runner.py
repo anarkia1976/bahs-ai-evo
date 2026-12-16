@@ -53,6 +53,11 @@ class PipelineRunner:
     def root_dir(self) -> Path:
         return Path(self.app.base_dir_var.get().strip() or ".").resolve()
 
+    def _set_run_buttons_state(self, state: str) -> None:
+        self.app.btn_run_all.configure(state=state)
+        if hasattr(self.app, "btn_run_full_seq"):
+            self.app.btn_run_full_seq.configure(state=state)
+
     def list_in_videos(self, base_dir: Path | None = None) -> list[Path]:
         in_dir = (base_dir or self.root_dir()) / "IN"
         if not in_dir.is_dir():
@@ -102,7 +107,7 @@ class PipelineRunner:
             compound=tk.LEFT if icon_img else "none",
         )
 
-    def upload_videos_to_in(self, auto_start_pipeline: bool = False) -> None:
+    def upload_videos_to_in(self, auto_start_pipeline: bool = False, auto_start_multi_stage: bool = False) -> None:
         if self.is_busy():
             messagebox.showwarning("Elaborazione in corso", "Attendi o interrompi l'esecuzione corrente prima di caricare video in IN/.")
             return
@@ -120,16 +125,22 @@ class PipelineRunner:
         if not files_to_copy:
             return
 
-        self.app.btn_run_all.configure(state=tk.DISABLED)
+        self._set_run_buttons_state(tk.DISABLED)
         self.app._set_status_state("in_corso")
         self.worker_thread = threading.Thread(
             target=self._copy_videos_worker,
-            args=(in_dir, files_to_copy, auto_start_pipeline),
+            args=(in_dir, files_to_copy, auto_start_pipeline, auto_start_multi_stage),
             daemon=True,
         )
         self.worker_thread.start()
 
-    def _copy_videos_worker(self, in_dir: Path, files_to_copy: list[Path], auto_start_pipeline: bool = False) -> None:
+    def _copy_videos_worker(
+        self,
+        in_dir: Path,
+        files_to_copy: list[Path],
+        auto_start_pipeline: bool = False,
+        auto_start_multi_stage: bool = False,
+    ) -> None:
         copied: list[str] = []
         has_error = False
         total_files = len(files_to_copy)
@@ -148,12 +159,16 @@ class PipelineRunner:
             if copied:
                 self.app._append_log(f"[IN] Caricati in IN/: {', '.join(copied)}\n")
             self.app._set_status_from_worker("errore" if has_error else "pronto", progress_pct=None)
-            self.app.after(0, lambda: self._on_upload_finished(auto_start_pipeline and not has_error and bool(copied)))
+            should_start_single = auto_start_pipeline and not has_error and bool(copied)
+            should_start_multi = auto_start_multi_stage and not has_error and bool(copied)
+            self.app.after(0, lambda: self._on_upload_finished(should_start_single, should_start_multi))
 
-    def _on_upload_finished(self, auto_start_pipeline: bool = False) -> None:
-        self.app.btn_run_all.configure(state=tk.NORMAL)
+    def _on_upload_finished(self, auto_start_pipeline: bool = False, auto_start_multi_stage: bool = False) -> None:
+        self._set_run_buttons_state(tk.NORMAL)
         self.refresh_in_videos_status()
-        if auto_start_pipeline:
+        if auto_start_multi_stage:
+            self.app.after(50, self.start_multi_stage_pipeline)
+        elif auto_start_pipeline:
             self.app.after(50, self.start_full_pipeline)
 
     def clear_in_folder(self) -> None:
@@ -276,10 +291,20 @@ class PipelineRunner:
         except Exception as exc:
             self.app._append_log(f"[GUI][WARN] Impossibile ricreare il file di log: {exc}\n")
 
-    def build_script_cmd(self, script_name: str, base_dir: Path) -> list[str]:
+    def build_script_cmd(
+        self,
+        script_name: str,
+        base_dir: Path,
+        tipo_override: str | None = None,
+        formato_override: str | None = None,
+    ) -> list[str]:
         script_path = self.scripts_dir / script_name
-        tipo_raw = self.app._effective_tipo()
-        fmt_slug = self.app._effective_formato()
+        tipo_raw = (tipo_override or self.app._effective_tipo()).strip()
+        fmt_slug = (
+            "1080P"
+            if tipo_raw.upper() != "HIGHLIGHTS"
+            else ((formato_override or self.app._effective_formato()).strip().upper())
+        )
         sottotitolo = self.app.sottotitolo_var.get().strip() or DEFAULT_SUB_TEXT
         sommario = self.app.sommario_var.get().strip()
 
@@ -342,9 +367,18 @@ class PipelineRunner:
 
         return cmd
 
-    def compute_pipeline_steps(self, base_dir: Path) -> list[str]:
-        tipo_raw = self.app._effective_tipo()
-        fmt_slug = self.app._effective_formato()
+    def compute_pipeline_steps(
+        self,
+        base_dir: Path,
+        tipo_override: str | None = None,
+        formato_override: str | None = None,
+    ) -> list[str]:
+        tipo_raw = (tipo_override or self.app._effective_tipo()).strip()
+        fmt_slug = (
+            "1080P"
+            if tipo_raw.upper() != "HIGHLIGHTS"
+            else ((formato_override or self.app._effective_formato()).strip().upper())
+        )
         tipo_slug = sanitize_slug(tipo_raw)
         skip_music = tipo_raw.upper() in NO_MUSIC_TYPES
 
@@ -370,7 +404,12 @@ class PipelineRunner:
         steps.append("11_BAHS_add-text-logo-overlay-ALL.py")
         return steps
 
-    def _ensure_in_videos_before_run(self, base_dir: Path, scripts: list[str]) -> bool:
+    def _ensure_in_videos_before_run(
+        self,
+        base_dir: Path,
+        scripts: list[str],
+        multi_stage: bool = False,
+    ) -> bool:
         self.refresh_in_videos_status()
         if self.list_in_videos(base_dir):
             return True
@@ -391,7 +430,10 @@ class PipelineRunner:
             self.app._append_log("[GUI] Esecuzione annullata: nessun video presente in IN/.\n")
             return False
 
-        self.upload_videos_to_in(auto_start_pipeline=True)
+        self.upload_videos_to_in(
+            auto_start_pipeline=not multi_stage,
+            auto_start_multi_stage=multi_stage,
+        )
         return False
 
     def start_single_step(self, script_name: str) -> None:
@@ -404,7 +446,41 @@ class PipelineRunner:
         ensure_project_dirs(base_dir, include_model_dir=True)
         steps = self.compute_pipeline_steps(base_dir)
         if self._ensure_in_videos_before_run(base_dir, steps):
-            self.launch_steps(steps, mode_label="PIPELINE COMPLETA")
+            self.launch_steps(steps, mode_label="PIPELINE SINGOLA")
+
+    def start_multi_stage_pipeline(self) -> None:
+        if self.is_busy():
+            messagebox.showwarning("Elaborazione in corso", "Attendi il completamento o premi 'Interrompi Pipeline'.")
+            return
+
+        base_dir = self.root_dir()
+        ensure_project_dirs(base_dir, include_model_dir=True)
+        if not self._ensure_in_videos_before_run(base_dir, ["MULTI_STAGE"], multi_stage=True):
+            return
+
+        stages = [
+            ("Highlights 1080p", "HIGHLIGHTS", "1080P"),
+            ("Highlights Reel", "HIGHLIGHTS", "REEL"),
+            ("Gameday", "GAMEDAY", "1080P"),
+        ]
+
+        self.app._save_settings()
+        self.stop_requested = False
+        self._set_run_buttons_state(tk.DISABLED)
+        self.app.btn_stop.configure(state=tk.NORMAL)
+        self.app._set_status_state("in_corso", current_step=1, total_steps=len(stages), progress_pct=0)
+
+        self.app._append_log(
+            f"\n{'=' * 72}\n"
+            f"[GUI] Avvio PIPELINE COMPLETA (Highlights 1080p -> Highlights Reel -> Gameday)\n"
+            f"{'=' * 72}\n"
+        )
+        self.worker_thread = threading.Thread(
+            target=self._run_multi_stage_worker,
+            args=(stages, base_dir),
+            daemon=True,
+        )
+        self.worker_thread.start()
 
     def launch_steps(self, scripts: list[str], mode_label: str) -> None:
         if self.is_busy():
@@ -416,7 +492,7 @@ class PipelineRunner:
         ensure_project_dirs(base_dir, include_model_dir=True)
 
         self.stop_requested = False
-        self.app.btn_run_all.configure(state=tk.DISABLED)
+        self._set_run_buttons_state(tk.DISABLED)
         self.app.btn_stop.configure(state=tk.NORMAL)
         self.app._set_status_state("in_corso", current_step=1, total_steps=len(scripts), progress_pct=0)
 
@@ -515,77 +591,155 @@ class PipelineRunner:
         self.app._append_log(f"[GUI] Stop completato (processi FFmpeg terminati: {killed_ff}, file temporanei rimossi: {removed_tmp}).\n")
         self.app._set_status_state("errore")
 
-    def _run_worker(self, scripts: list[str], base_dir: Path) -> None:
+    def _apply_stage_ui_state(self, tipo_val: str, fmt_val: str) -> None:
+        self.app.tipo_var.set(tipo_val)
+        self.app._on_tipo_changed()
+        if tipo_val == "HIGHLIGHTS":
+            self.app.formato_var.set(fmt_val)
+
+    def _restore_stage_ui_state(self, prev_tipo: str, prev_fmt: str) -> None:
+        self.app.tipo_var.set(prev_tipo)
+        self.app._on_tipo_changed()
+        if prev_tipo == "HIGHLIGHTS":
+            self.app.formato_var.set(prev_fmt)
+
+    def _execute_script_list(
+        self,
+        scripts: list[str],
+        base_dir: Path,
+        tipo_override: str | None = None,
+        formato_override: str | None = None,
+        stage_idx: int | None = None,
+        total_stages: int | None = None,
+    ) -> bool:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
-
-        final_state = "terminato"
         total_steps = len(scripts)
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+        for idx, script_name in enumerate(scripts, start=1):
+            if self.stop_requested:
+                return False
+
+            step_counter = stage_idx if stage_idx is not None else idx
+            step_total = total_stages if total_stages is not None else total_steps
+            self.app._set_status_from_worker("in_corso", step_counter, step_total, 0)
+
+            cmd = self.build_script_cmd(
+                script_name,
+                base_dir,
+                tipo_override=tipo_override,
+                formato_override=formato_override,
+            )
+            self.app._append_log(f"\n>>> [{idx}/{total_steps}] Avvio {script_name}...\n")
+
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(base_dir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                creationflags=creationflags,
+            )
+            self.current_proc = proc
+
+            if proc.stdout:
+                for raw_line in iter(proc.stdout.readline, ""):
+                    if self.stop_requested:
+                        self.terminate_process_tree(proc)
+                        break
+                    clean_line = ANSI_RE.sub("", raw_line).rstrip("\r\n")
+                    m_prog = PROGRESS_RE.match(clean_line.strip())
+                    if m_prog:
+                        self.app._set_status_from_worker("in_corso", step_counter, step_total, int(m_prog.group(1)))
+                        continue
+                    if clean_line.strip():
+                        self.app._append_log(clean_line + "\n")
+
+            rc = proc.wait()
+            self.current_proc = None
+
+            if self.stop_requested:
+                self.kill_project_ffmpeg_processes(base_dir)
+                self.cleanup_video_temp_files(base_dir)
+                self.app._append_log("[GUI] Elaborazione interrotta e file temporanei ripuliti.\n")
+                return False
+
+            if rc != 0:
+                self.cleanup_video_temp_files(base_dir)
+                self.app._append_log(f"\n[GUI][ERRORE] {script_name} terminato con codice {rc}.\n")
+                return False
+
+            self.app._set_status_from_worker("in_corso", step_counter, step_total, 100)
+            self.app._append_log(f"<<< [{idx}/{total_steps}] {script_name} completato con successo.\n")
+
+        return True
+
+    def _run_multi_stage_worker(self, stages: list[tuple[str, str, str]], base_dir: Path) -> None:
+        prev_tipo = self.app.tipo_var.get()
+        prev_fmt = self.app.formato_var.get()
+        final_state = "terminato"
 
         try:
-            for idx, script_name in enumerate(scripts, start=1):
+            for stage_idx, (stage_label, tipo_val, fmt_val) in enumerate(stages, start=1):
                 if self.stop_requested:
                     final_state = "errore"
                     break
 
-                self.app._set_status_from_worker("in_corso", idx, total_steps, 0)
-                cmd = self.build_script_cmd(script_name, base_dir)
-                self.app._append_log(f"\n>>> [{idx}/{total_steps}] Avvio {script_name}...\n")
+                self.app.after(0, lambda t=tipo_val, f=fmt_val: self._apply_stage_ui_state(t, f))
+                steps = self.compute_pipeline_steps(base_dir, tipo_override=tipo_val, formato_override=fmt_val)
 
-                creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(base_dir),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    env=env,
-                    creationflags=creationflags,
+                self.app._append_log(
+                    f"\n{'-' * 72}\n"
+                    f"[GUI][STAGE {stage_idx}/{len(stages)}] {stage_label} (Tipo={tipo_val}, Formato={fmt_val}) -> {len(steps)} step\n"
+                    f"{'-' * 72}\n"
                 )
-                self.current_proc = proc
 
-                if proc.stdout:
-                    for raw_line in iter(proc.stdout.readline, ""):
-                        if self.stop_requested:
-                            self.terminate_process_tree(proc)
-                            break
-                        clean_line = ANSI_RE.sub("", raw_line).rstrip("\r\n")
-                        m_prog = PROGRESS_RE.match(clean_line.strip())
-                        if m_prog:
-                            self.app._set_status_from_worker("in_corso", idx, total_steps, int(m_prog.group(1)))
-                            continue
-                        if clean_line.strip():
-                            self.app._append_log(clean_line + "\n")
-
-                rc = proc.wait()
-                self.current_proc = None
-
-                if self.stop_requested:
-                    self.kill_project_ffmpeg_processes(base_dir)
-                    self.cleanup_video_temp_files(base_dir)
-                    self.app._append_log("[GUI] Elaborazione interrotta e file temporanei ripuliti.\n")
+                stage_ok = self._execute_script_list(
+                    scripts=steps,
+                    base_dir=base_dir,
+                    tipo_override=tipo_val,
+                    formato_override=fmt_val,
+                    stage_idx=stage_idx,
+                    total_stages=len(stages),
+                )
+                if not stage_ok:
                     final_state = "errore"
                     break
-
-                if rc != 0:
-                    self.cleanup_video_temp_files(base_dir)
-                    self.app._append_log(f"\n[GUI][ERRORE] {script_name} terminato con codice {rc}.\n")
-                    final_state = "errore"
-                    break
-
-                self.app._set_status_from_worker("in_corso", idx, total_steps, 100)
-                self.app._append_log(f"<<< [{idx}/{total_steps}] {script_name} completato con successo.\n")
             else:
-                self.app._append_log(f"\n{'=' * 72}\n[GUI] Elaborazione terminata! Controlla la cartella FINAL/.\n{'=' * 72}\n")
+                self.app._append_log(
+                    f"\n{'=' * 72}\n"
+                    f"[GUI] PIPELINE COMPLETA terminata (Highlights 1080p, Highlights Reel, Gameday)! Controlla FINAL/.\n"
+                    f"{'=' * 72}\n"
+                )
                 final_state = "terminato"
         except Exception as exc:
             self.app._append_log(f"\n[GUI][ECCEZIONE] {exc}\n")
             final_state = "errore"
         finally:
+            self.app.after(0, lambda t=prev_tipo, f=prev_fmt: self._restore_stage_ui_state(t, f))
             self.current_proc = None
-            self.app._set_status_from_worker(final_state, None, total_steps, None)
+            self.app._set_status_from_worker(final_state, None, len(stages), None)
+            self.app.after(0, self.app._on_worker_finished)
+
+    def _run_worker(self, scripts: list[str], base_dir: Path) -> None:
+        final_state = "terminato"
+        try:
+            ok = self._execute_script_list(scripts=scripts, base_dir=base_dir)
+            if ok:
+                self.app._append_log(f"\n{'=' * 72}\n[GUI] Elaborazione terminata! Controlla la cartella FINAL/.\n{'=' * 72}\n")
+                final_state = "terminato"
+            else:
+                final_state = "errore"
+        except Exception as exc:
+            self.app._append_log(f"\n[GUI][ECCEZIONE] {exc}\n")
+            final_state = "errore"
+        finally:
+            self.current_proc = None
+            self.app._set_status_from_worker(final_state, None, len(scripts), None)
             self.app.after(0, self.app._on_worker_finished)
