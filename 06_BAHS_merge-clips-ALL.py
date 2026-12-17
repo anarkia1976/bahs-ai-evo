@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import json
 import logging
 import argparse
 import threading
@@ -173,32 +174,86 @@ def format_clip_label(clip_path: Path) -> str:
     return stem
 
 
-def probe_media_info(path: Path) -> tuple[float, bool]:
+def _parse_ffprobe_rate(rate_str: str | None) -> float:
+    raw = str(rate_str or "").strip()
+    if not raw or raw == "0/0":
+        return 0.0
+    if "/" in raw:
+        num_s, den_s = raw.split("/", 1)
+        try:
+            num_f, den_f = float(num_s), float(den_s)
+            return (num_f / den_f) if den_f > 0 else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        return float(raw)
+    except ValueError:
+        return 0.0
+
+
+def probe_media_info(path: Path) -> tuple[float, bool, float]:
+    """Restituisce (durata_sec, has_audio, fps) rilevati tramite ffprobe."""
     cmd = [
         "ffprobe",
         "-v",
         "error",
         "-show_entries",
-        "format=duration:stream=codec_type",
+        "format=duration:stream=codec_type,r_frame_rate,avg_frame_rate,nb_frames,duration",
         "-of",
-        "default=noprint_wrappers=1",
+        "json",
         str(path),
     ]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if res.returncode != 0:
-        return 0.0, False
-    duration = 0.0
+    if res.returncode != 0 or not res.stdout.strip():
+        return 0.0, False, 30.0
+
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return 0.0, False, 30.0
+
+    fmt = data.get("format") or {}
+    try:
+        duration = max(0.0, float(fmt.get("duration") or 0.0))
+    except (TypeError, ValueError):
+        duration = 0.0
+
     has_audio = False
-    for line in res.stdout.splitlines():
-        line = line.strip()
-        if line.startswith("duration="):
+    chosen_fps = 0.0
+    found_video = False
+
+    for st in data.get("streams") or []:
+        ctype = st.get("codec_type")
+        if ctype == "video" and not found_video:
+            found_video = True
             try:
-                duration = max(0.0, float(line.split("=", 1)[1]))
-            except ValueError:
-                duration = 0.0
-        elif line == "codec_type=audio":
+                st_dur = max(0.0, float(st.get("duration") or 0.0))
+            except (TypeError, ValueError):
+                st_dur = 0.0
+            if st_dur > 0.0:
+                duration = st_dur
+
+            r_fps = _parse_ffprobe_rate(st.get("r_frame_rate"))
+            avg_fps = _parse_ffprobe_rate(st.get("avg_frame_rate"))
+
+            try:
+                nb_f = int(st.get("nb_frames") or 0)
+            except (TypeError, ValueError):
+                nb_f = 0
+
+            calc_fps = (nb_f / duration) if (nb_f > 0 and duration > 0.0) else 0.0
+            chosen_fps = (
+                avg_fps
+                if avg_fps > 1.0
+                else (calc_fps if calc_fps > 1.0 else (r_fps if r_fps > 1.0 else 30.0))
+            )
+            if calc_fps > 1.0 and chosen_fps > 1.0 and abs(calc_fps - chosen_fps) > 0.5:
+                chosen_fps = calc_fps
+        elif ctype == "audio":
             has_audio = True
-    return duration, has_audio
+
+    fps_out = round(chosen_fps, 6) if chosen_fps > 1.0 else 30.0
+    return duration, has_audio, fps_out
 
 
 def trova_clip_formato(out_dir: Path, tipo_slug: str, fmt_slug: str) -> list[Path]:
@@ -260,15 +315,17 @@ def normalize_clip(
     is_last: bool,
     duration: float,
     has_audio: bool,
+    fps: float,
     use_fade: bool,
     use_flash: bool,
     res: dict,
     logger: logging.Logger,
 ) -> tuple[bool, float, str]:
     safe_dur = max(0.05, duration)
+    safe_fps = float(fps) if fps and fps > 1.0 else 30.0
     fade_d = min(FADE_DURATION, safe_dur * 0.45)
 
-    vf = "fps=30,format=yuv420p"
+    vf = f"fps={safe_fps:.6f},format=yuv420p"
     af = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
 
     if use_fade and is_first and fade_d > 0.05:
@@ -289,6 +346,10 @@ def normalize_clip(
         vf,
         "-af",
         af,
+        "-r",
+        f"{safe_fps:.6f}",
+        "-fps_mode",
+        "cfr",
         *build_encode_args(res["preset"], res["threads_per_worker"], faststart=False),
         str(dst),
     ])
@@ -297,7 +358,7 @@ def normalize_clip(
     if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
         logger.info(
             f"[{SCRIPT_NAME}] Normalizzata clip '{src.name}' -> '{dst.name}' "
-            f"(dur={safe_dur:.2f}s, audio={has_audio}, flash={use_flash and not is_last})"
+            f"(fps={safe_fps:.3f}, dur={safe_dur:.2f}s, audio={has_audio}, flash={use_flash and not is_last})"
         )
         return True, safe_dur, ""
 
@@ -369,9 +430,9 @@ def _normalize_clips_parallel(
     bar_lock = threading.Lock()
     last_pct = -1
 
-    def _worker_norm(idx: int, clip_p: Path) -> tuple[int, Path, Path, float]:
+    def _worker_norm(idx: int, clip_p: Path) -> tuple[int, Path, Path, float, float]:
         dst_p = step_tmp_dir / f"norm_{idx:03d}.mp4"
-        dur, has_audio = probe_media_info(clip_p)
+        dur, has_audio, clip_fps = probe_media_info(clip_p)
         ok_norm, out_dur, err_norm = normalize_clip(
             clip_p,
             dst_p,
@@ -379,6 +440,7 @@ def _normalize_clips_parallel(
             idx == total_n - 1,
             dur,
             has_audio,
+            clip_fps,
             use_fade,
             use_flash,
             res,
@@ -386,7 +448,7 @@ def _normalize_clips_parallel(
         )
         if not ok_norm:
             raise RuntimeError(f"Errore normalizzazione clip '{clip_p.name}': {err_norm}")
-        return idx, clip_p, dst_p, out_dur
+        return idx, clip_p, dst_p, out_dur, clip_fps
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
@@ -394,8 +456,8 @@ def _normalize_clips_parallel(
             for idx, clip_p in enumerate(selected_clips)
         }
         for fut in as_completed(futures):
-            idx, clip_p, dst_p, out_dur = fut.result()
-            norm_results[idx] = {"path": dst_p, "duration": out_dur}
+            idx, clip_p, dst_p, out_dur, clip_fps = fut.result()
+            norm_results[idx] = {"path": dst_p, "duration": out_dur, "fps": clip_fps}
             with bar_lock:
                 bar.set_postfix_str(format_clip_label(clip_p))
                 bar.update(1)
@@ -512,11 +574,12 @@ def _merge_with_xfade(
     logger: logging.Logger,
     log_file: Path,
 ) -> None:
+    target_fps = max((float(it.get("fps") or 30.0) for it in norm_items), default=30.0)
     cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
     for item in norm_items:
         cmd.extend(["-i", str(item["path"])])
 
-    fc_parts = [f"[{idx}:v]settb=AVTB[vt{idx}]" for idx in range(len(norm_items))]
+    fc_parts = [f"[{idx}:v]fps={target_fps:.6f},settb=AVTB[vt{idx}]" for idx in range(len(norm_items))]
     cur_dur = norm_items[0]["duration"]
     for i in range(len(norm_items) - 1):
         step_parts, cur_dur = _build_xfade_step(
@@ -538,10 +601,14 @@ def _merge_with_xfade(
         "[vout]",
         "-map",
         "[aout]",
+        "-r",
+        f"{target_fps:.6f}",
+        "-fps_mode",
+        "cfr",
         *build_encode_args(res["preset"], res["threads"], faststart=True),
         str(tmp_out_file),
     ])
-    logger.info(f"[{SCRIPT_NAME}] Esecuzione FFmpeg xfade ({effect_slug}, {len(norm_items)} clip).")
+    logger.info(f"[{SCRIPT_NAME}] Esecuzione FFmpeg xfade ({effect_slug}, {len(norm_items)} clip, fps={target_fps:.3f}).")
 
     proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0 or not tmp_out_file.is_file() or tmp_out_file.stat().st_size == 0:
