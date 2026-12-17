@@ -446,9 +446,10 @@ def generate_blocks_reveal_sequence(
         logger.warning(f"[{SCRIPT_NAME}] Pillow non disponibile: impossibile generare sequenza a_blocchi.")
         return None
 
+    safe_fps = max(1, int(fps))
     out_frames_dir.mkdir(parents=True, exist_ok=True)
-    num_frames = max(1, int(round(duration_sec * fps)))
-    inv_fps = 1.0 / float(fps)
+    num_frames = max(1, int(round(duration_sec * safe_fps)))
+    inv_fps = 1.0 / float(safe_fps)
 
     trans_time = min(0.85, max(0.30, duration_sec * 0.22))
     hold_end = max(trans_time + 0.10, duration_sec - trans_time)
@@ -477,7 +478,7 @@ def generate_blocks_reveal_sequence(
                 frame,
                 _render_blocks_reveal_band(
                     width, height, top_x, top_y, top_text, top_font,
-                    top_block_w, top_block_h, top_block_y, t, *top_times, fps, empty_rgba, zero_mask_l,
+                    top_block_w, top_block_h, top_block_y, t, *top_times, safe_fps, empty_rgba, zero_mask_l,
                 ),
             )
 
@@ -486,7 +487,7 @@ def generate_blocks_reveal_sequence(
                 frame,
                 _render_blocks_reveal_band(
                     width, height, sub_x, sub_y, sub_text, sub_font,
-                    sub_block_w, sub_block_h, sub_block_y, t, *sub_times, fps, empty_rgba, zero_mask_l,
+                    sub_block_w, sub_block_h, sub_block_y, t, *sub_times, safe_fps, empty_rgba, zero_mask_l,
                 ),
             )
 
@@ -495,14 +496,14 @@ def generate_blocks_reveal_sequence(
                 frame,
                 _render_blocks_reveal_band(
                     width, height, sum_x, sum_y, sum_text, sum_font,
-                    sum_block_w, sum_block_h, sum_block_y, t, *sum_times, fps, empty_rgba, zero_mask_l,
+                    sum_block_w, sum_block_h, sum_block_y, t, *sum_times, safe_fps, empty_rgba, zero_mask_l,
                 ),
             )
 
         frame.save(out_frames_dir / f"frame_{idx:04d}.png", format="PNG", compress_level=1)
 
     logger.info(
-        f"[{SCRIPT_NAME}] Sequenza Pillow 'a_blocchi' generata: {num_frames} frame ({fps} fps) in '{out_frames_dir}'"
+        f"[{SCRIPT_NAME}] Sequenza Pillow 'a_blocchi' generata: {num_frames} frame ({safe_fps} fps) in '{out_frames_dir}'"
     )
     return out_frames_dir / "frame_%04d.png"
 
@@ -547,18 +548,36 @@ def escape_drawtext_fontfile(font_path: Path) -> str:
     return posix_path.replace(":", "\\:").replace("'", "\\'")
 
 
+def _parse_ffprobe_rate(rate_str: str | None) -> float:
+    raw = str(rate_str or "").strip()
+    if not raw or raw == "0/0":
+        return 0.0
+    if "/" in raw:
+        num_s, den_s = raw.split("/", 1)
+        try:
+            num_f, den_f = float(num_s), float(den_s)
+            return (num_f / den_f) if den_f > 0 else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        return float(raw)
+    except ValueError:
+        return 0.0
+
+
 def probe_media_dimensions(media_path: Path, is_video: bool = True) -> dict:
     info = {
         "duration_ms": 0,
         "width": 0,
         "height": 0,
+        "fps": 0.0,
         "pix_fmt": "",
         "sar": "",
         "has_audio": False,
         "audio_codec": "",
     }
     entries = (
-        "format=duration:stream=codec_type,codec_name,width,height,pix_fmt,sample_aspect_ratio"
+        "format=duration:stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration,pix_fmt,sample_aspect_ratio"
         if is_video
         else "stream=codec_type,width,height"
     )
@@ -572,11 +591,14 @@ def probe_media_dimensions(media_path: Path, is_video: bool = True) -> dict:
     except json.JSONDecodeError:
         return info
 
+    duration_sec = 0.0
     if is_video:
         fmt = data.get("format") or {}
         try:
-            info["duration_ms"] = max(0, int(round(float(fmt.get("duration", 0)) * 1000.0)))
+            duration_sec = max(0.0, float(fmt.get("duration", 0)))
+            info["duration_ms"] = int(round(duration_sec * 1000.0))
         except (TypeError, ValueError):
+            duration_sec = 0.0
             info["duration_ms"] = 0
 
     for stream in data.get("streams") or []:
@@ -586,11 +608,40 @@ def probe_media_dimensions(media_path: Path, is_video: bool = True) -> dict:
             info["height"] = int(stream.get("height") or 0)
             info["pix_fmt"] = str(stream.get("pix_fmt") or "")
             info["sar"] = str(stream.get("sample_aspect_ratio") or "")
+
+            try:
+                st_dur = max(0.0, float(stream.get("duration") or 0.0))
+            except (TypeError, ValueError):
+                st_dur = 0.0
+            eff_dur = st_dur if st_dur > 0.0 else duration_sec
+
+            r_fps = _parse_ffprobe_rate(stream.get("r_frame_rate"))
+            avg_fps = _parse_ffprobe_rate(stream.get("avg_frame_rate"))
+            try:
+                nb_f = int(stream.get("nb_frames") or 0)
+            except (TypeError, ValueError):
+                nb_f = 0
+            calc_fps = (nb_f / eff_dur) if (nb_f > 0 and eff_dur > 0.0) else 0.0
+
+            chosen_fps = (
+                avg_fps
+                if avg_fps > 1.0
+                else (calc_fps if calc_fps > 1.0 else (r_fps if r_fps > 1.0 else 0.0))
+            )
+            if calc_fps > 1.0 and chosen_fps > 1.0 and abs(calc_fps - chosen_fps) > 0.5:
+                chosen_fps = calc_fps
+            info["fps"] = chosen_fps
         elif ctype == "audio" and not info["has_audio"]:
             info["has_audio"] = True
             info["audio_codec"] = str(stream.get("codec_name") or "").lower()
 
     return info
+
+
+def resolve_blocks_anim_fps(video_fps: float, fallback_fps: int = BLOCKS_ANIM_FPS) -> int:
+    if video_fps and video_fps > 1.0:
+        return max(15, min(120, int(round(video_fps))))
+    return max(15, min(120, int(fallback_fps)))
 
 
 def get_scaled_logo_height(logo_path: Path, target_w: int) -> int:
@@ -1309,6 +1360,7 @@ def main() -> None:
 
         vid_meta = probe_media_dimensions(in_video, is_video=True)
         total_ms = vid_meta["duration_ms"]
+        anim_fps = resolve_blocks_anim_fps(float(vid_meta.get("fps") or 0.0), fallback_fps=BLOCKS_ANIM_FPS)
 
         geom = _compute_overlay_geometry(
             fmt_slug=fmt_slug,
@@ -1340,7 +1392,7 @@ def main() -> None:
                 width=geom["target_w"],
                 height=geom["target_h"],
                 duration_sec=display_sec,
-                fps=BLOCKS_ANIM_FPS,
+                fps=anim_fps,
                 top_enabled=use_pil_top,
                 top_text=top_text,
                 top_font_path=runtime_title_font,
@@ -1409,7 +1461,7 @@ def main() -> None:
         if logo_path:
             cmd.extend(["-i", str(logo_path)])
         if pil_pattern:
-            cmd.extend(["-framerate", str(BLOCKS_ANIM_FPS), "-i", str(pil_pattern)])
+            cmd.extend(["-framerate", str(anim_fps), "-i", str(pil_pattern)])
 
         cmd.extend(["-filter_complex", filter_complex, "-map", v_out_label])
 
@@ -1437,6 +1489,7 @@ def main() -> None:
 
         logger.info(
             f"[{SCRIPT_NAME}] Avvio FFmpeg (already_norm={already_norm}, total_ms={total_ms}, "
+            f"vid_fps={vid_meta.get('fps', 0.0):.3f}, anim_fps={anim_fps}, "
             f"preset='{res['preset']}', threads={res['threads']}, out='{out_file.name}')"
         )
 
