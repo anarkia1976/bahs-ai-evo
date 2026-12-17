@@ -224,7 +224,7 @@ class AssetsManager:
             return
 
         try:
-            scaled_img = self.load_scaled_photo(logo_path, max_w=230, max_h=115, bg_hex=bg_hex)
+            scaled_img = self.load_scaled_photo(logo_path, max_w=300, max_h=185, bg_hex=bg_hex)
             if scaled_img is not None:
                 self._extra_logo_img = scaled_img
                 self.app.logo_preview_lbl.configure(
