@@ -229,6 +229,7 @@ OUT/
 TMP/
 LOG/
 MUSIC/
+EXTRA/BACKUP/
 
 # Files progetto BasketHighlights
 gui_settings.json
