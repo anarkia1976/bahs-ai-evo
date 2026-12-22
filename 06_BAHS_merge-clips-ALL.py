@@ -2,6 +2,7 @@ import os
 import re
 import sys
 import json
+import random
 import logging
 import argparse
 import threading
@@ -159,6 +160,45 @@ def resolve_xfade_transition_name(requested: str, available: set[str], logger: l
     resolved = "fade" if "fade" in available else next(iter(available), "fade")
     _XFADE_RESOLVED_CACHE[cache_key] = resolved
     return resolved
+
+
+def _build_cycle_mix_sequence(
+    num_transitions: int,
+    available_xfade: set[str],
+    logger: logging.Logger,
+    pool: tuple[str, ...] = CYCLE_MIX_LIST,
+    pool_mode: str = "curated",
+) -> tuple[list[str], int]:
+    """Genera una sequenza pseudo-casuale per-run senza ripetizioni consecutive."""
+    seed = random.SystemRandom().randrange(1, 2**31 - 1)
+    rng = random.Random(seed)
+
+    if pool_mode == "all_xfade":
+        candidates = [t for t in WIKI_XFADE_TRANSITIONS if t in available_xfade] or list(pool)
+    else:
+        candidates = list(pool)
+
+    sequence: list[str] = []
+    bag: list[str] = []
+    prev_tr: str | None = None
+
+    for _ in range(max(0, num_transitions)):
+        if not bag:
+            bag = candidates.copy()
+            rng.shuffle(bag)
+            if prev_tr is not None and len(bag) > 1 and bag[0] == prev_tr:
+                bag[0], bag[1] = bag[1], bag[0]
+        chosen = bag.pop()
+        if chosen == prev_tr and len(candidates) > 1:
+            alternatives = [c for c in candidates if c != prev_tr]
+            chosen = rng.choice(alternatives)
+        sequence.append(chosen)
+        prev_tr = chosen
+
+    logger.info(
+        f"[{SCRIPT_NAME}] cycle_mix randomizzato (seed={seed}, mode={pool_mode}): {sequence}"
+    )
+    return sequence, seed
 
 
 def _emit_progress(pct: int) -> None:
@@ -519,10 +559,14 @@ def _build_xfade_step(
     use_flash: bool,
     available_xfade: set[str],
     logger: logging.Logger,
+    cycle_mix_seq: list[str] | None = None,
 ) -> tuple[list[str], float]:
     cycle_len = len(CYCLE_MIX_LIST)
     if transition_name == "cycle_mix":
-        raw_tr = CYCLE_MIX_LIST[step_idx % cycle_len]
+        if cycle_mix_seq and step_idx < len(cycle_mix_seq):
+            raw_tr = cycle_mix_seq[step_idx]
+        else:
+            raw_tr = CYCLE_MIX_LIST[step_idx % cycle_len]
         tr_step = resolve_xfade_transition_name(raw_tr, available_xfade, logger)
         base_d = FADE_DURATION
     elif transition_name == "basket_flash":
@@ -579,6 +623,15 @@ def _merge_with_xfade(
     for item in norm_items:
         cmd.extend(["-i", str(item["path"])])
 
+    cycle_mix_seq: list[str] | None = None
+    if transition_name == "cycle_mix" and len(norm_items) > 1:
+        cycle_mix_seq, _ = _build_cycle_mix_sequence(
+            num_transitions=len(norm_items) - 1,
+            available_xfade=available_xfade,
+            logger=logger,
+            pool_mode="curated",
+        )
+
     fc_parts = [f"[{idx}:v]fps={target_fps:.6f},settb=AVTB[vt{idx}]" for idx in range(len(norm_items))]
     cur_dur = norm_items[0]["duration"]
     for i in range(len(norm_items) - 1):
@@ -591,6 +644,7 @@ def _merge_with_xfade(
             use_flash=use_flash,
             available_xfade=available_xfade,
             logger=logger,
+            cycle_mix_seq=cycle_mix_seq,
         )
         fc_parts.extend(step_parts)
 
